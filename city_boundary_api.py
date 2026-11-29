@@ -21,6 +21,7 @@ ROOT = "https://raw.githubusercontent.com/junwang23/geoCN/master/geojson/"
 ADMIN_ROOT = "https://raw.githubusercontent.com/modood/Administrative-divisions-of-China/master/dist/"
 DISTRICT_ROOT = "https://raw.githubusercontent.com/pamaforce/geojson/main/geojson_wgs84/100000/"
 PALETTE = ["173f96", "53b8e8", "9fe3cb", "ffe68a", "ef754e", "bb2847"]
+PROVINCES = {'北京市': 'Beijing', '天津市': 'Tianjin', '河北省': 'Hebei', '山西省': 'Shanxi', '内蒙古自治区': 'Inner Mongolia', '辽宁省': 'Liaoning', '吉林省': 'Jilin', '黑龙江省': 'Heilongjiang', '上海市': 'Shanghai', '江苏省': 'Jiangsu', '浙江省': 'Zhejiang', '安徽省': 'Anhui', '福建省': 'Fujian', '江西省': 'Jiangxi', '山东省': 'Shandong', '河南省': 'Henan', '湖北省': 'Hubei', '湖南省': 'Hunan', '广东省': 'Guangdong', '广西壮族自治区': 'Guangxi', '海南省': 'Hainan', '重庆市': 'Chongqing', '四川省': 'Sichuan', '贵州省': 'Guizhou', '云南省': 'Yunnan', '西藏自治区': 'Tibet', '陕西省': 'Shaanxi', '甘肃省': 'Gansu', '青海省': 'Qianghai', '宁夏回族自治区': 'Ningxia', '新疆维吾尔自治区': 'Xinjiang', '台湾省': 'Taiwan', '香港特别行政区': 'Hongkong', '澳门特别行政区': 'Macau'}
 MUNICIPALITIES = {"北京": "Beijing", "天津": "Tianjin", "上海": "Shanghai", "重庆": "Chongqing"}
 grid_counts = {}
 
@@ -80,10 +81,13 @@ def district_geometry(code):
 def district_boundary(city, district):
     name = city.strip().removesuffix("市")
     district = district.strip()
-    if not district.endswith("区"):
-        raise HTTPException(422, detail="目前支持市辖区查询，请输入完整区名，例如“蜀山区”。")
+    if not district.endswith(("区","县","旗","市")):
+        raise HTTPException(422, detail="请提供完整县区名称，例如“蜀山区”或“肥西县”。")
     cities, areas = administrative_index()
-    if name in MUNICIPALITIES:
+    if name in PROVINCES:
+        provincial_code={"北京市":"11","天津市":"12","河北省":"13","山西省":"14","内蒙古自治区":"15","辽宁省":"21","吉林省":"22","黑龙江省":"23","上海市":"31","江苏省":"32","浙江省":"33","安徽省":"34","福建省":"35","江西省":"36","山东省":"37","河南省":"41","湖北省":"42","湖南省":"43","广东省":"44","广西壮族自治区":"45","海南省":"46","重庆市":"50","四川省":"51","贵州省":"52","云南省":"53","西藏自治区":"54","陕西省":"61","甘肃省":"62","青海省":"63","宁夏回族自治区":"64","新疆维吾尔自治区":"65"}.get(name)
+        codes={str(item["code"]) for item in cities if str(item["provinceCode"])==provincial_code}
+    elif name in MUNICIPALITIES:
         codes = {str(item["code"]) for item in cities
                  if str(item["provinceCode"]) == {"北京":"11","天津":"12","上海":"31","重庆":"50"}[name]
                  and item["name"] == "市辖区"}
@@ -107,9 +111,10 @@ def city_boundary(city, district=None):
     if district:
         return district_boundary(city, district)
     name = city.strip().removesuffix("市")
-    if name.endswith(("区", "县")):
-        raise HTTPException(422, detail="当前接口只支持城市和直辖市边界。")
-    if name in MUNICIPALITIES:
+    if name in PROVINCES:
+        filename = "china_provinces.json"
+        matches = [item for item in boundary_file(filename) if item["properties"]["name"] == PROVINCES[name]]
+    elif name in MUNICIPALITIES:
         filename = "china_provinces.json"
         matches = [item for item in boundary_file(filename)
                    if item["properties"]["name"] == MUNICIPALITIES[name]]
@@ -118,7 +123,7 @@ def city_boundary(city, district=None):
         matches = [item for item in boundary_file(filename)
                    if item["properties"]["name"].removesuffix("市") == name]
     if len(matches) != 1:
-        raise HTTPException(422, detail=f"没有找到唯一的{name}城市边界，请核对城市全称。")
+        raise HTTPException(422, detail=f"没有找到唯一的{name}行政区边界，请核对地区全称。")
     return matches[0], filename
 
 
