@@ -98,6 +98,39 @@ def unpack(raw, metric):
                         for i in range(5)]}
 
 
+def grouped_statistics(image,area,projection,metric,boundary):
+    """One native-grid scan for national classes AND all seven regional means.
+
+    Region membership follows rasterized administrative zones on the native grid.
+    Each valid native pixel contributes its pixelArea, never its display PNG value.
+    """
+    import ee
+    features=[]
+    for feature in boundary['features']:
+        prefix=str(feature.get('properties',{}).get('adcode',''))[:2]
+        index=next((i for i,prefixes in enumerate(REGIONS.values()) if prefix in prefixes),None)
+        if index is not None:features.append({**feature,'properties':{**feature.get('properties',{}),'zone':index}})
+    zones=ee.Image.constant(-1).toInt16().setDefaultProjection(projection).paint(ee.FeatureCollection({'type':'FeatureCollection','features':features}),'zone')
+    level=ee.Image.constant(0).toInt16().setDefaultProjection(projection)
+    for index,edge in enumerate(CLASSES[metric][1:-1],1):level=level.where(image.gte(edge),index)
+    weight=ee.Image.pixelArea().updateMask(image.mask()).updateMask(zones.gte(0))
+    values=image.multiply(weight).rename('weighted_sum').addBands(weight.rename('valid_area')).addBands(zones.multiply(5).add(level).rename('zone_class'))
+    return values.reduceRegion(reducer=ee.Reducer.sum().repeat(2).group(groupField=2,groupName='zone_class'),geometry=area,crs=projection,maxPixels=2e9,tileScale=8)
+
+
+def unpack_grouped(raw,metric):
+    total={'valid_area':0,'weighted_sum':0,**{'class_'+str(i):0 for i in range(5)}}
+    zones={name:{'valid_area':0,'weighted_sum':0} for name in REGIONS}
+    for group in (raw or {}).get('groups',[]):
+        zone,level=divmod(int(group['zone_class']),5)
+        if not 0<=zone<len(REGIONS):continue
+        weighted,area=group['sum']
+        if area is None or area<=0 or weighted is None:continue
+        total['valid_area']+=area;total['weighted_sum']+=weighted;total['class_'+str(level)]+=area
+        local=zones[list(REGIONS)[zone]];local['valid_area']+=area;local['weighted_sum']+=weighted
+    return unpack(total,metric),{name:unpack(values,metric)['mean'] for name,values in zones.items()},total
+
+
 def calculate(payload, download_map, run_chunk=None, progress=None):
     import ee
     year, month, operation = payload['year'], payload.get('month', 7), payload['operation']
@@ -124,7 +157,21 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
                     graphs[f'{comparison_year}-{m}-{metric}'] = weighted_statistics(image,area,projection,metric,False)
             if graphs:
                 def compute():return ee.Dictionary(graphs).getInfo()
-                raw.update(run_chunk(compute) if run_chunk else compute())
+                if run_chunk:
+                    # Completed months survive a retry; never redo the entire year.
+                    piece=worker_cache_path({**payload,'annual_piece':m})
+                    saved=None
+                    try:
+                        doc=json.loads(piece.read_text(encoding='utf-8'))
+                        if doc['expires']>time.time():saved=doc['data']
+                    except (OSError,ValueError,KeyError):pass
+                    if saved is None:
+                        saved=run_chunk(compute)
+                        temporary=piece.with_suffix('.tmp')
+                        temporary.write_text(json.dumps({'expires':time.time()+cache_seconds(payload),'data':saved},allow_nan=False),encoding='utf-8')
+                        os.replace(temporary,piece)
+                    raw.update(saved)
+                else:raw.update(compute())
             if progress:
                 rows=[]
                 for completed in range(1,13):
@@ -165,6 +212,17 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
                                                 minimum=-20 if metric=='temperature' else -.2,
                                                 maximum=50 if metric=='temperature' else 1)
         result['map_png_base64'] = run_chunk(download) if run_chunk else download()
+        return result
+    if run_chunk:
+        result['statistics']={};regional={name:{'name':name} for name in REGIONS}
+        for metric in PRODUCTS:
+            image,_,projection=period_image(year,month,metric,area)
+            raw=run_chunk(lambda:grouped_statistics(image,area,projection,metric,payload['boundary']).getInfo())
+            statistics,means,_=unpack_grouped(raw,metric)
+            result['statistics'][metric]=statistics
+            for name,value in means.items():regional[name][metric]=value
+        result['regions']=list(regional.values())
+        result['regions_note']='七大区域按省级行政区归并，台湾省归入华东；分区在产品原生网格栅格化。均值和等级占比按有效像元面积加权。'
         return result
     graphs = {}
     for metric in PRODUCTS:
@@ -243,7 +301,7 @@ def register_home_api(app, check_token, run_gee, download_map):
     from typing import Literal
     @app.get('/research2/home/capabilities',dependencies=[Depends(check_token)])
     def capabilities():
-        return {'schema':SCHEMA,'visual_style':VISUAL_STYLE,'datasets':PRODUCTS,'precompute':True}
+        return {'schema':SCHEMA,'visual_style':VISUAL_STYLE,'datasets':PRODUCTS,'precompute':True,'statistics_revision':2}
     class OverviewQuery(BaseModel):
         model_config = ConfigDict(extra='forbid')
         year: int = Field(ge=2000,le=2026)
