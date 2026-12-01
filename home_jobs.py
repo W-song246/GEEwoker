@@ -12,6 +12,7 @@ class HomeJobs:
         self.run_gee,self.download_map=run_gee,download_map
         self.lock=threading.RLock();self.entries={};self.queue=queue.PriorityQueue()
         self.counter=itertools.count();self.stop=threading.Event();self.thread=None
+        self.active=None;self.started_at=None;self.phase='idle';self.chunks=0
         self.boundary_path=Path(__file__).resolve().parent/'home_national_boundaries.json'
 
     def national(self,operation,year,month,metric):
@@ -56,7 +57,13 @@ class HomeJobs:
         # queries to proceed while an annual overview is being built.
         for attempt in range(150):
             if self.stop.is_set():raise RuntimeError('Worker stopping')
-            try:return self.run_gee(operation)
+            try:
+                self.phase='waiting_for_gee'
+                def execute():
+                    self.phase='gee_request'
+                    result=operation();self.chunks+=1;self.phase='between_requests'
+                    return result
+                return self.run_gee(execute)
             except Exception as error:
                 if getattr(error,'status_code',None)!=429:raise
                 self.stop.wait(2)
@@ -67,6 +74,7 @@ class HomeJobs:
             try:_,_,key,payload=self.queue.get(timeout=1)
             except queue.Empty:continue
             began=time.monotonic()
+            self.active={k:payload[k] for k in ('operation','year','month','metric')};self.started_at=time.time();self.chunks=0
             try:
                 self.slot(lambda:None) # Initialize authenticated EE before graph construction.
                 def progress(data):
@@ -81,7 +89,12 @@ class HomeJobs:
                 reason=detail.get('message','') if isinstance(detail,dict) else ''
                 logging.getLogger('uvicorn.error').error('National %s failed (%s): %s',payload['operation'],type(error).__name__,reason)
                 with self.lock:self.entries[key]={'status':'unavailable','schema':SCHEMA,'retry_at':time.time()+30,'message':'真实 GEE 计算未完成，请稍后重试。','error_type':detail.get('error_type',type(error).__name__) if isinstance(detail,dict) else type(error).__name__,'reason':reason[:350]}
-            finally:self.queue.task_done()
+            finally:self.active=None;self.phase='idle';self.queue.task_done()
+
+    def health(self):
+        return {'revision':3,'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
+                'phase':self.phase,'completed_requests':self.chunks,'queued':self.queue.qsize(),
+                'thread_alive':bool(self.thread and self.thread.is_alive())}
 
     def start_default(self):
         if os.getenv('MELON_HOME_PRECOMPUTE','1')=='0' or not self.boundary_path.is_file():return
