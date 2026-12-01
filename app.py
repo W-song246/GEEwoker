@@ -135,7 +135,7 @@ def health():
     return {"status": "ok", "service": "gee-worker", "api_version": 12,
             "capabilities": ["center-temperature-30km-v1", "center-history-30km-v1",
                                "city-boundary-temperature-v1", "temperature-explorer-v1", "vegetation-ndvi-v1", "temperature-vegetation-relationship-v1"],
-            "gee_initialized": gee_ready, "gee_connection": gee_connection,
+            "home_api": "melon-home-v1-eco25", "gee_initialized": gee_ready, "gee_connection": gee_connection,
             "map_check": map_check, "history_check": history_check, "vegetation_check": vegetation_check}
 
 
@@ -638,3 +638,7 @@ register_city_api(app, check_token, run_gee, download_map)
 
 from temperature_explorer_api import register_explorer_api
 register_explorer_api(app, check_token, run_gee, download_map)
+
+# MELON_HOME_ECO23
+from homepage_gee import register_home_api
+register_home_api(app, check_token, run_gee, download_map)

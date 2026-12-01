@@ -1,0 +1,303 @@
+"""National overview GEE extension. Uses the existing products and QC, not samples.
+
+Install next to the existing Worker app.py, then call register_home_api(app,
+check_token, run_gee, download_map). No credential is stored in this module.
+"""
+import base64
+import calendar
+import math
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+SCHEMA = 'melon-home-v1'
+VISUAL_STYLE = 'approved-reference-20261130'
+PRODUCTS = {'temperature': 'MODIS/061/MOD11A1', 'ndvi': 'MODIS/061/MOD13Q1'}
+PALETTES = {
+    # Sampled from the user's approved color ramps, rather than a replacement palette.
+    'temperature': ['0329ed','03b2fe','93f79e','fdcc2e','fd5f17','f6020e'],
+    'ndvi': ['fae8b2','d9e867','8dd626','3cb409','017701','045001'],
+}
+CLASSES = {'temperature': [None,0,10,20,30,None], 'ndvi': [None,.2,.4,.6,.8,None]}
+REGIONS = {
+    '华东': ['31','32','33','34','35','36','37','71'],
+    '华南': ['44','45','46','81','82'],
+    '华中': ['41','42','43'], '华北': ['11','12','13','14','15'],
+    '西南': ['50','51','52','53','54'], '西北': ['61','62','63','64','65'],
+    '东北': ['21','22','23'],
+}
+
+
+def full_month(year, month, today=None):
+    today = today or datetime.now(ZoneInfo('Asia/Shanghai')).date()
+    end = date(year, month, calendar.monthrange(year, month)[1])
+    return 2000 <= year <= 2026 and end < today and (year, month) != (2000, 1)
+
+
+def yoy(value, previous, metric):
+    if value is None or previous is None:
+        return None
+    if metric == 'temperature':
+        return value - previous
+    return (value - previous) / previous * 100 if previous > 0 else None
+
+
+def period_image(year, month, metric, area):
+    import ee
+    import city_boundary_api as temperature
+    import vegetation_explorer_api as vegetation
+    from types import SimpleNamespace
+    first = date(year, month, 1)
+    last = date(year, month, calendar.monthrange(year, month)[1])
+    if metric == 'temperature':
+        collection = temperature.images(first, last, area)
+        band = 'LST_C'
+    else:
+        collection = vegetation.images(SimpleNamespace(start=first, end=last), area)
+        band = 'NDVI'
+    projection = ee.ImageCollection(PRODUCTS[metric]).first().select(band if metric == 'ndvi' else 'LST_Day_1km').projection()
+    empty = ee.Image.constant(0).rename(band).updateMask(ee.Image.constant(0))
+    image = ee.Image(ee.Algorithms.If(collection.size().gt(0), collection.mean(), empty)).setDefaultProjection(projection).clip(area)
+    return image, collection, projection
+
+
+def weighted_statistics(image, area, projection, metric, classes=True):
+    """Area-weighted mean and class areas on the product's native equal-area grid.
+
+    Mask is applied before both numerator and denominator. The polygon boundary
+    fraction is weighted by reduceRegion; no pixel-count percentage or seeded sample.
+    """
+    import ee
+    pixel = ee.Image.pixelArea().updateMask(image.mask()).rename('valid_area')
+    values = image.multiply(pixel).rename('weighted_sum').addBands(pixel)
+    if classes:
+        edges = CLASSES[metric]
+        for index in range(5):
+            condition = ee.Image.constant(1)
+            if edges[index] is not None:
+                condition = condition.And(image.gte(edges[index]))
+            if edges[index+1] is not None:
+                condition = condition.And(image.lt(edges[index+1]))
+            values = values.addBands(pixel.updateMask(condition).rename('class_'+str(index)))
+    return values.reduceRegion(reducer=ee.Reducer.sum(), geometry=area, crs=projection,
+                               maxPixels=2e9, tileScale=8)
+
+
+def unpack(raw, metric):
+    raw = raw or {}
+    area = raw.get('valid_area') or 0
+    return {'mean': raw['weighted_sum']/area if area and raw.get('weighted_sum') is not None else None,
+            'valid_area_m2': area,
+            'classes': [{'lower': CLASSES[metric][i], 'upper': CLASSES[metric][i+1],
+                         'area_m2': raw.get('class_'+str(i)) or 0,
+                         'percent': (raw.get('class_'+str(i)) or 0)/area*100 if area else None}
+                        for i in range(5)]}
+
+
+def calculate(payload, download_map, run_chunk=None, progress=None):
+    import ee
+    year, month, operation = payload['year'], payload.get('month', 7), payload['operation']
+    collection = ee.FeatureCollection(payload['boundary'])
+    area = collection.geometry(maxError=100)
+    result = {'schema': SCHEMA, 'operation': operation, 'year': year, 'month': month,
+              'code': payload.get('code','100000'), 'metric': payload.get('metric','temperature'),
+              'source_mode': 'live', 'datasets': PRODUCTS,
+              'visual_style': VISUAL_STYLE,
+              'method': 'QC-filtered monthly pixel-mean composites; native-grid pixel-area weighted; class percentages use valid area',
+              'ndvi_time_basis': 'actual_pixel_observation_date_inside_requested_month',
+              'scope': 'national' if operation != 'map' else payload.get('code','100000')}
+    if operation == 'annual':
+        raw = {}
+        # Bound each GEE computation to at most four national reductions.
+        # A single 48-reduction graph can exceed the interactive aggregation quota.
+        for m in range(1,13):
+            graphs = {}
+            for comparison_year in (year-1, year):
+                if not full_month(comparison_year,m):
+                    continue
+                for metric in PRODUCTS:
+                    image, _, projection = period_image(comparison_year,m,metric,area)
+                    graphs[f'{comparison_year}-{m}-{metric}'] = weighted_statistics(image,area,projection,metric,False)
+            if graphs:
+                def compute():return ee.Dictionary(graphs).getInfo()
+                raw.update(run_chunk(compute) if run_chunk else compute())
+            if progress:
+                rows=[]
+                for completed in range(1,13):
+                    row={'month':completed}
+                    for metric in PRODUCTS:
+                        value=unpack(raw.get(f'{year}-{completed}-{metric}'),metric)['mean']
+                        previous=unpack(raw.get(f'{year-1}-{completed}-{metric}'),metric)['mean']
+                        row[metric]=value
+                        row[metric+'_yoy']=yoy(value,previous,metric)
+                    rows.append(row)
+                progress({**result,'status':'partial','months':rows,'completed_months':m})
+        result['months'] = []
+        for m in range(1,13):
+            row = {'month':m}
+            for metric in PRODUCTS:
+                value = unpack(raw.get(f'{year}-{m}-{metric}'),metric)['mean']
+                previous = unpack(raw.get(f'{year-1}-{m}-{metric}'),metric)['mean']
+                row[metric] = value
+                row[metric+'_yoy'] = yoy(value,previous,metric)
+            result['months'].append(row)
+        return result
+    if not full_month(year,month):
+        return {**result, 'status':'unavailable','message':'该月份尚未完成或没有对应产品，暂无数据。'}
+    if operation == 'map':
+        metric = payload['metric']
+        image, images, projection = period_image(year,month,metric,area)
+        def count():return image.reduceRegion(reducer=ee.Reducer.count(),geometry=area,crs=projection,
+                                       scale=10000 if payload.get('code')=='100000' else 1000,maxPixels=2e8).getInfo()
+        available = run_chunk(count) if run_chunk else count()
+        if not any(available.values()):
+            return {**result,'status':'unavailable','message':'该范围暂无通过质量筛选的影像。'}
+        def geometry():return area.bounds(maxError=100,proj='EPSG:4326').coordinates().getInfo()[0]
+        bounds = run_chunk(geometry) if run_chunk else geometry()
+        result['bounds'] = [[min(p[1] for p in bounds),min(p[0] for p in bounds)],
+                            [max(p[1] for p in bounds),max(p[0] for p in bounds)]]
+        # computePixels uses the same Mercator bounds as GeoStage UV mapping.
+        def download():return download_map(image,area,palette=PALETTES[metric],
+                                                minimum=-20 if metric=='temperature' else -.2,
+                                                maximum=50 if metric=='temperature' else 1)
+        result['map_png_base64'] = run_chunk(download) if run_chunk else download()
+        return result
+    graphs = {}
+    for metric in PRODUCTS:
+        image, _, projection = period_image(year,month,metric,area)
+        graphs[metric] = weighted_statistics(image,area,projection,metric)
+        for name, prefixes in REGIONS.items():
+            features = [f for f in payload['boundary']['features'] if str(f['properties'].get('adcode',''))[:2] in prefixes]
+            if features:
+                region = ee.FeatureCollection({'type':'FeatureCollection','features':features}).geometry(maxError=100)
+                graphs[name+'-'+metric] = weighted_statistics(image,region,projection,metric,False)
+    if run_chunk:
+        raw={}
+        # Limit simultaneous aggregations without changing the native scientific grid.
+        keys=list(graphs)
+        for offset in range(0,len(keys),3):
+            part={k:graphs[k] for k in keys[offset:offset+3]}
+            raw.update(run_chunk(lambda:ee.Dictionary(part).getInfo()))
+    else:raw = ee.Dictionary(graphs).getInfo()
+    result['statistics'] = {metric:unpack(raw.get(metric),metric) for metric in PRODUCTS}
+    result['regions'] = [{'name':name,**{metric:unpack(raw.get(name+'-'+metric),metric)['mean'] for metric in PRODUCTS}} for name in REGIONS]
+    result['regions_note'] = '七大区域按省级行政区归并，台湾省归入华东。面积占比分母为各产品有效像元面积。'
+    return result
+
+
+def worker_cache_path(payload):
+    identity={k:v for k,v in payload.items()}
+    identity['schema']=SCHEMA;identity['visual_style']=VISUAL_STYLE
+    digest=hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    root=Path(os.getenv('MELON_HOME_CACHE_DIR','/tmp/melon-home-cache'))
+    root.mkdir(parents=True,exist_ok=True)
+    return root/(digest+'.json')
+
+
+def cache_seconds(payload,historical=90*86400):
+    today=datetime.now(ZoneInfo('Asia/Shanghai')).date()
+    if payload['operation']=='annual':
+        return 6*3600 if payload['year']>=today.year else historical
+    last=date(payload['year'],payload['month'],calendar.monthrange(payload['year'],payload['month'])[1])
+    return 6*3600 if (today-last).days<=62 else historical
+
+
+def cached_calculate(payload,download_map,run_chunk=None,progress=None):
+    path=worker_cache_path(payload)
+    if path.is_file():
+        try:
+            record=json.loads(path.read_text(encoding='utf-8'))
+            if record['expires']>time.time():return record['data']
+        except (OSError,ValueError,KeyError):pass
+    result=calculate(payload,download_map,run_chunk,progress)
+    if result.get('status')!='unavailable':
+        temporary=path.with_suffix('.'+os.urandom(5).hex()+'.tmp')
+        temporary.write_text(json.dumps({'expires':time.time()+cache_seconds(payload),'data':result},allow_nan=False),encoding='utf-8')
+        os.replace(temporary,path)
+    return result
+
+
+def register_home_api(app, check_token, run_gee, download_map):
+    # Existing region/point endpoints reference these modules at call time.
+    # Keep scientific calculations unchanged; align ONLY their PNG visualization.
+    import city_boundary_api
+    import vegetation_explorer_api
+    import temperature_explorer_api
+    city_boundary_api.PALETTE = PALETTES['temperature']
+    vegetation_explorer_api.PALETTE = PALETTES['ndvi']
+    def mark_metadata(module):
+        original=module.metadata
+        if getattr(original,'_approved_style23',False):return
+        def metadata(*args,**kwargs):
+            return {**original(*args,**kwargs),'visual_style':VISUAL_STYLE}
+        metadata._approved_style23=True
+        module.metadata=metadata
+    mark_metadata(temperature_explorer_api)
+    mark_metadata(vegetation_explorer_api)
+    from fastapi import Depends, HTTPException
+    from pydantic import BaseModel, ConfigDict, Field
+    from typing import Literal
+    @app.get('/research2/home/capabilities',dependencies=[Depends(check_token)])
+    def capabilities():
+        return {'schema':SCHEMA,'visual_style':VISUAL_STYLE,'datasets':PRODUCTS,'precompute':True}
+    class OverviewQuery(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        year: int = Field(ge=2000,le=2026)
+        month: int = Field(default=7,ge=1,le=12)
+        operation: Literal['monthly','annual','map']
+        metric: Literal['temperature','ndvi'] = 'temperature'
+        code: str = Field(default='100000',pattern=r'^\d{6}$')
+        boundary: dict
+    from home_jobs import HomeJobs
+    service=HomeJobs(run_gee,download_map)
+    app.state.home_jobs=service
+    @app.post('/research2/home/overview',dependencies=[Depends(check_token)])
+    def overview(query:OverviewQuery):
+        boundary = query.boundary
+        if boundary.get('type') != 'FeatureCollection' or not 1 <= len(boundary.get('features',[])) <= 500:
+            raise HTTPException(422,'Invalid administrative FeatureCollection')
+        # Cache hits do not need to enter the single active GEE computation slot.
+        payload=query.model_dump();path=worker_cache_path(payload)
+        if path.is_file():
+            try:
+                saved=json.loads(path.read_text(encoding='utf-8'))
+                if saved['expires']>time.time():return saved['data']
+            except (OSError,ValueError,KeyError):pass
+        return service.get(payload)
+    @app.get('/research2/home/snapshot')
+    def snapshot(operation:str='monthly',year:int=2025,month:int=7,metric:str='temperature'):
+        # Only already-precomputed public NATIONAL observations; never starts GEE work.
+        if operation not in ('map','monthly','annual') or not 2000<=year<=2026 or not 1<=month<=12 or metric not in PRODUCTS:
+            raise HTTPException(422,'Invalid period or operation')
+        return service.snapshot(operation,year,month,metric)
+    from contextlib import asynccontextmanager
+    previous=app.router.lifespan_context
+    @asynccontextmanager
+    async def lifespan(application):
+        async with previous(application):
+            service.start_default()
+            yield
+            service.stop.set()
+    app.router.lifespan_context=lifespan
+
+
+if __name__=='__main__':
+    import argparse
+    parser=argparse.ArgumentParser(description='Precompute real national homepage data in the existing GEE Worker environment.')
+    parser.add_argument('--precompute',action='store_true',required=True)
+    parser.add_argument('--year',type=int,default=2025)
+    parser.add_argument('--month',type=int,default=7)
+    parser.add_argument('--boundary',type=Path,default=Path(__file__).resolve().parent/'home_national_boundaries.json')
+    args=parser.parse_args()
+    if not 2000<=args.year<=2026 or not 1<=args.month<=12:parser.error('Invalid year/month')
+    import app as worker
+    worker.initialize_gee()
+    boundary=json.loads(args.boundary.read_text(encoding='utf-8'))
+    for operation,metric in [('map','temperature'),('map','ndvi'),('monthly','temperature'),('annual','temperature')]:
+        payload={'operation':operation,'year':args.year,'month':7 if operation=='annual' else args.month,'code':'100000','metric':metric,'boundary':boundary}
+        result=cached_calculate(payload,worker.download_map)
+        print(operation,metric,result.get('status','ready'),flush=True)
