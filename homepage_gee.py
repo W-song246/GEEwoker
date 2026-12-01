@@ -1,4 +1,4 @@
-"""National overview GEE extension. Uses the existing products and QC, not samples.
+"""National overview: owner-selected monthly MOD13A3; detailed MOD13Q1 is unchanged.
 
 Install next to the existing Worker app.py, then call register_home_api(app,
 check_token, run_gee, download_map). No credential is stored in this module.
@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 SCHEMA = 'melon-home-v1'
 VISUAL_STYLE = 'approved-reference-20261130'
-PRODUCTS = {'temperature': 'MODIS/061/MOD11A1', 'ndvi': 'MODIS/061/MOD13Q1'}
+PRODUCTS = {'temperature': 'MODIS/061/MOD11A1', 'ndvi': 'MODIS/061/MOD13A3'}
 PALETTES = {
     # Sampled from the user's approved color ramps, rather than a replacement palette.
     'temperature': ['0329ed','03b2fe','93f79e','fdcc2e','fd5f17','f6020e'],
@@ -50,14 +50,16 @@ def period_image(year, month, metric, area):
     import ee
     import city_boundary_api as temperature
     import vegetation_explorer_api as vegetation
-    from types import SimpleNamespace
     first = date(year, month, 1)
     last = date(year, month, calendar.monthrange(year, month)[1])
     if metric == 'temperature':
         collection = temperature.images(first, last, area)
         band = 'LST_C'
     else:
-        collection = vegetation.images(SimpleNamespace(start=first, end=last), area)
+        # Owner-approved national monthly 1 km product; reuse the same good-quality,
+        # land-only mask and scaling, without fabricating per-day observations.
+        collection = (ee.ImageCollection(PRODUCTS[metric]).filterDate(first.isoformat(),(last+timedelta(days=1)).isoformat())
+                      .filterBounds(area).map(vegetation.prepare))
         band = 'NDVI'
     projection = ee.ImageCollection(PRODUCTS[metric]).first().select(band if metric == 'ndvi' else 'LST_Day_1km').projection()
     empty = ee.Image.constant(0).rename(band).updateMask(ee.Image.constant(0))
@@ -141,7 +143,7 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
               'source_mode': 'live', 'datasets': PRODUCTS,
               'visual_style': VISUAL_STYLE,
               'method': 'QC-filtered monthly pixel-mean composites; native-grid pixel-area weighted; class percentages use valid area',
-              'ndvi_time_basis': 'actual_pixel_observation_date_inside_requested_month',
+              'ndvi_time_basis': 'MOD13A3_monthly_product_weighted_temporal_average',
               'scope': 'national' if operation != 'map' else payload.get('code','100000')}
     if operation == 'annual':
         raw = {}
@@ -217,38 +219,14 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
         result['statistics']={};regional={name:{'name':name} for name in REGIONS}
         for metric in PRODUCTS:
             image,_,projection=period_image(year,month,metric,area)
-            if metric=='ndvi':
-                # The 250 m national grouping exceeds the interactive GEE memory/time
-                # budget. Reduce disjoint real provinces on the SAME native grid,
-                # persist each result, and sum areas/weighted numerators exactly.
-                # Never downsample the NDVI values or derive statistics from PNGs.
-                total={'valid_area':0,'weighted_sum':0,**{'class_'+str(i):0 for i in range(5)}}
-                local={name:{'valid_area':0,'weighted_sum':0} for name in REGIONS}
-                for feature in payload['boundary']['features']:
-                    code=str(feature.get('properties',{}).get('adcode',''))
-                    name=next((name for name,prefixes in REGIONS.items() if code[:2] in prefixes),None)
-                    if name is None:continue
-                    part=worker_cache_path({**payload,'operation':'ndvi-province-statistics','province':code})
-                    raw=None
-                    try:
-                        doc=json.loads(part.read_text(encoding='utf-8'))
-                        if doc['expires']>time.time():raw=doc['data']
-                    except (OSError,ValueError,KeyError):pass
-                    if raw is None:
-                        geometry=ee.Geometry(feature['geometry'])
-                        raw=run_chunk(lambda:weighted_statistics(image,geometry,projection,metric).getInfo())
-                        temporary=part.with_suffix('.tmp');temporary.write_text(json.dumps({'expires':time.time()+cache_seconds(payload),'data':raw},allow_nan=False),encoding='utf-8');os.replace(temporary,part)
-                    for key in total:total[key]+=raw.get(key) or 0
-                    for key in local[name]:local[name][key]+=raw.get(key) or 0
-                statistics=unpack(total,metric);means={name:unpack(raw,metric)['mean'] for name,raw in local.items()}
-            else:
-                raw=run_chunk(lambda:grouped_statistics(image,area,projection,metric,payload['boundary']).getInfo())
-                statistics,means,_=unpack_grouped(raw,metric)
+            raw=run_chunk(lambda:grouped_statistics(image,area,projection,metric,payload['boundary']).getInfo())
+            statistics,means,_=unpack_grouped(raw,metric)
             result['statistics'][metric]=statistics
             for name,value in means.items():regional[name][metric]=value
             if progress:progress({**result,'status':'partial','regions':list(regional.values()),'completed_metrics':list(result['statistics'])})
         result['regions']=list(regional.values())
-        result['regions_note']='七大区域按省级行政区归并，台湾省归入华东。NDVI按原生250米网格分省计算有效面积及加权和后汇总，温度按原生网格分区。'
+        result['metric_status']={m:('ready' if result['statistics'][m]['mean'] is not None else 'unavailable') for m in PRODUCTS}
+        result['regions_note']='七大区域按省级行政区归并，台湾省归入华东。首页NDVI使用MOD13A3月度1公里产品，温度使用MOD11A1；均在产品原生网格按有效像元面积加权。详细查询保留MOD13Q1原生250米。'
         return result
     graphs = {}
     for metric in PRODUCTS:
@@ -275,7 +253,7 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
 
 def worker_cache_path(payload):
     identity={k:v for k,v in payload.items()}
-    identity['schema']=SCHEMA;identity['visual_style']=VISUAL_STYLE
+    identity['schema']=SCHEMA;identity['visual_style']=VISUAL_STYLE;identity['datasets']=PRODUCTS
     digest=hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     root=Path(os.getenv('MELON_HOME_CACHE_DIR','/tmp/melon-home-cache'))
     root.mkdir(parents=True,exist_ok=True)
