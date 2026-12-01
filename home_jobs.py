@@ -100,3 +100,6 @@ class HomeJobs:
         if os.getenv('MELON_HOME_PRECOMPUTE','1')=='0' or not self.boundary_path.is_file():return
         for operation,metric in [('map','temperature'),('map','ndvi'),('monthly','temperature'),('annual','temperature')]:
             self.get(self.national(operation,2025,7,metric))
+        # A single preceding-year comparison is useful for immediate time switching;
+        # never load all 27 years at startup.
+        for metric in PRODUCTS:self.get(self.national('map',2024,7,metric))

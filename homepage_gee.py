@@ -150,7 +150,10 @@ def province_statistics(image,projection,metric,boundary,classes=True):
     rows=values.reduceRegions(collection=ee.FeatureCollection({'type':'FeatureCollection','features':features}),
                              reducer=ee.Reducer.sum().forEach(names),crs=projection,tileScale=4)
     # Return 34 short records rather than retransmitting the large GeoJSON geometry.
-    return rows.map(lambda feature:ee.Feature(None,feature.toDictionary(['adcode']+names)))
+    # FeatureCollections nested in an EE Dictionary can be returned as collection
+    # descriptions. Materialize primitive property dictionaries for annual batches.
+    records=rows.toList(len(features)).map(lambda feature:ee.Dictionary({'properties':ee.Feature(feature).toDictionary(['adcode']+names)}))
+    return ee.Dictionary({'features':records})
 
 
 def unpack_provinces(raw,metric):
@@ -169,14 +172,31 @@ def native_mean(raw,metric):
     return unpack_provinces(raw,metric)[0]['mean'] if raw and 'features' in raw else unpack(raw,metric)['mean']
 
 
+def map_grid(boundary):
+    """Same Web Mercator grid as GeoStage, from supplied real boundary coordinates.
+
+    Avoid two extra network calls just to discover already-known bounding boxes.
+    """
+    points=[p for f in boundary['features'] for polygon in (f['geometry']['coordinates'] if f['geometry']['type']=='MultiPolygon' else [f['geometry']['coordinates']]) for ring in polygon for p in ring]
+    west,east=min(p[0] for p in points),max(p[0] for p in points)
+    south,north=min(p[1] for p in points),max(p[1] for p in points)
+    radius=6378137
+    left,right=[math.radians(v)*radius for v in (west,east)]
+    bottom,top=[math.log(math.tan(math.pi/4+math.radians(max(-85,min(85,v)))/2))*radius for v in (south,north)]
+    span_x,span_y=right-left,top-bottom
+    if span_x<=0 or span_y<=0:raise ValueError('Invalid imagery bounds')
+    pixel=max(span_x,span_y)/700
+    width,height=max(1,min(700,math.ceil(span_x/pixel))),max(1,min(700,math.ceil(span_y/pixel)))
+    grid={'dimensions':{'width':width,'height':height},'affineTransform':{'scaleX':span_x/width,'shearX':0,'translateX':left,'shearY':0,'scaleY':-span_y/height,'translateY':top},'crsCode':'EPSG:3857'}
+    return [[south,west],[north,east]],grid
+
+
 def calculate(payload, download_map, run_chunk=None, progress=None):
     import ee
     year, month, operation = payload['year'], payload.get('month', 7), payload['operation']
     collection = ee.FeatureCollection(payload['boundary'])
-    if operation=='map':area=collection.geometry(maxError=100)
-    else:
-        points=[p for f in payload['boundary']['features'] for polygon in (f['geometry']['coordinates'] if f['geometry']['type']=='MultiPolygon' else [f['geometry']['coordinates']]) for ring in polygon for p in ring]
-        area=ee.Geometry.Rectangle([min(p[0] for p in points),min(p[1] for p in points),max(p[0] for p in points),max(p[1] for p in points)],geodesic=False)
+    bounds,_=map_grid(payload['boundary'])
+    area=ee.Geometry.Rectangle([bounds[0][1],bounds[0][0],bounds[1][1],bounds[1][0]],geodesic=False)
     result = {'schema': SCHEMA, 'operation': operation, 'year': year, 'month': month,
               'code': payload.get('code','100000'), 'metric': payload.get('metric','temperature'),
               'source_mode': 'live', 'datasets': PRODUCTS,
@@ -239,19 +259,16 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
     if operation == 'map':
         metric = payload['metric']
         image, images, projection = period_image(year,month,metric,area)
-        def count():return image.reduceRegion(reducer=ee.Reducer.count(),geometry=area,crs=projection,
-                                       scale=10000 if payload.get('code')=='100000' else 1000,maxPixels=2e8).getInfo()
+        def count():return images.size().getInfo()
         available = run_chunk(count) if run_chunk else count()
-        if not any(available.values()):
+        if not available:
             return {**result,'status':'unavailable','message':'该范围暂无通过质量筛选的影像。'}
-        def geometry():return area.bounds(maxError=100,proj='EPSG:4326').coordinates().getInfo()[0]
-        bounds = run_chunk(geometry) if run_chunk else geometry()
-        result['bounds'] = [[min(p[1] for p in bounds),min(p[0] for p in bounds)],
-                            [max(p[1] for p in bounds),max(p[0] for p in bounds)]]
-        # computePixels uses the same Mercator bounds as GeoStage UV mapping.
-        def download():return download_map(image,area,palette=PALETTES[metric],
-                                                minimum=-20 if metric=='temperature' else -.2,
-                                                maximum=50 if metric=='temperature' else 1)
+        result['bounds'],grid=map_grid(payload['boundary'])
+        def download():
+            visual=image.clipToCollection(collection).visualize(min=-20 if metric=='temperature' else -.2,max=50 if metric=='temperature' else 1,palette=PALETTES[metric],forceRgbOutput=True)
+            content=ee.data.computePixels({'expression':visual,'fileFormat':'PNG','grid':grid})
+            if len(content)>4*1024*1024 or not content.startswith(b'\x89PNG\r\n\x1a\n'):raise ValueError('Invalid imagery PNG')
+            return base64.b64encode(content).decode('ascii')
         result['map_png_base64'] = run_chunk(download) if run_chunk else download()
         return result
     if run_chunk:
@@ -293,7 +310,7 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
 def worker_cache_path(payload):
     identity={k:v for k,v in payload.items()}
     identity['schema']=SCHEMA;identity['visual_style']=VISUAL_STYLE;identity['datasets']=PRODUCTS
-    if payload['operation']!='map':identity['statistics_revision']='native-province-regions-v1'
+    if payload['operation']!='map':identity['statistics_revision']='native-province-values-v2'
     digest=hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     root=Path(os.getenv('MELON_HOME_CACHE_DIR','/tmp/melon-home-cache'))
     root.mkdir(parents=True,exist_ok=True)
