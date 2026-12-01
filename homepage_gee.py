@@ -63,7 +63,9 @@ def period_image(year, month, metric, area):
         band = 'NDVI'
     projection = ee.ImageCollection(PRODUCTS[metric]).first().select(band if metric == 'ndvi' else 'LST_Day_1km').projection()
     empty = ee.Image.constant(0).rename(band).updateMask(ee.Image.constant(0))
-    image = ee.Image(ee.Algorithms.If(collection.size().gt(0), collection.mean(), empty)).setDefaultProjection(projection).clip(area)
+    # Reducers already receive their administrative geometries. Avoid a second,
+    # expensive country-union mask; download_map clips the rendered image itself.
+    image = ee.Image(ee.Algorithms.If(collection.size().gt(0), collection.mean(), empty)).setDefaultProjection(projection)
     return image, collection, projection
 
 
@@ -133,11 +135,48 @@ def unpack_grouped(raw,metric):
     return unpack(total,metric),{name:unpack(values,metric)['mean'] for name,values in zones.items()},total
 
 
+def province_statistics(image,projection,metric,boundary,classes=True):
+    import ee
+    names=['weighted_sum','valid_area']+(['class_'+str(i) for i in range(5)] if classes else [])
+    weight=ee.Image.pixelArea().updateMask(image.mask())
+    values=image.multiply(weight).rename('weighted_sum').addBands(weight.rename('valid_area'))
+    if classes:
+        for index in range(5):
+            mask=ee.Image.constant(1)
+            if CLASSES[metric][index] is not None:mask=mask.And(image.gte(CLASSES[metric][index]))
+            if CLASSES[metric][index+1] is not None:mask=mask.And(image.lt(CLASSES[metric][index+1]))
+            values=values.addBands(weight.updateMask(mask).rename('class_'+str(index)))
+    features=[f for f in boundary['features'] if any(str(f.get('properties',{}).get('adcode',''))[:2] in prefixes for prefixes in REGIONS.values())]
+    rows=values.reduceRegions(collection=ee.FeatureCollection({'type':'FeatureCollection','features':features}),
+                             reducer=ee.Reducer.sum().forEach(names),crs=projection,tileScale=4)
+    # Return 34 short records rather than retransmitting the large GeoJSON geometry.
+    return rows.map(lambda feature:ee.Feature(None,feature.toDictionary(['adcode']+names)))
+
+
+def unpack_provinces(raw,metric):
+    total={'valid_area':0,'weighted_sum':0,**{'class_'+str(i):0 for i in range(5)}}
+    regions={name:{'valid_area':0,'weighted_sum':0} for name in REGIONS}
+    for feature in (raw or {}).get('features',[]):
+        row=feature.get('properties',{})
+        region=next((name for name,prefixes in REGIONS.items() if str(row.get('adcode',''))[:2] in prefixes),None)
+        if region is None:continue
+        for key in total:total[key]+=row.get(key) or 0
+        for key in regions[region]:regions[region][key]+=row.get(key) or 0
+    return unpack(total,metric),{name:unpack(row,metric)['mean'] for name,row in regions.items()}
+
+
+def native_mean(raw,metric):
+    return unpack_provinces(raw,metric)[0]['mean'] if raw and 'features' in raw else unpack(raw,metric)['mean']
+
+
 def calculate(payload, download_map, run_chunk=None, progress=None):
     import ee
     year, month, operation = payload['year'], payload.get('month', 7), payload['operation']
     collection = ee.FeatureCollection(payload['boundary'])
-    area = collection.geometry(maxError=100)
+    if operation=='map':area=collection.geometry(maxError=100)
+    else:
+        points=[p for f in payload['boundary']['features'] for polygon in (f['geometry']['coordinates'] if f['geometry']['type']=='MultiPolygon' else [f['geometry']['coordinates']]) for ring in polygon for p in ring]
+        area=ee.Geometry.Rectangle([min(p[0] for p in points),min(p[1] for p in points),max(p[0] for p in points),max(p[1] for p in points)],geodesic=False)
     result = {'schema': SCHEMA, 'operation': operation, 'year': year, 'month': month,
               'code': payload.get('code','100000'), 'metric': payload.get('metric','temperature'),
               'source_mode': 'live', 'datasets': PRODUCTS,
@@ -156,7 +195,7 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
                     continue
                 for metric in PRODUCTS:
                     image, _, projection = period_image(comparison_year,m,metric,area)
-                    graphs[f'{comparison_year}-{m}-{metric}'] = weighted_statistics(image,area,projection,metric,False)
+                    graphs[f'{comparison_year}-{m}-{metric}'] = province_statistics(image,projection,metric,payload['boundary'],False)
             if graphs:
                 def compute():return ee.Dictionary(graphs).getInfo()
                 if run_chunk:
@@ -179,8 +218,8 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
                 for completed in range(1,13):
                     row={'month':completed}
                     for metric in PRODUCTS:
-                        value=unpack(raw.get(f'{year}-{completed}-{metric}'),metric)['mean']
-                        previous=unpack(raw.get(f'{year-1}-{completed}-{metric}'),metric)['mean']
+                        value=native_mean(raw.get(f'{year}-{completed}-{metric}'),metric)
+                        previous=native_mean(raw.get(f'{year-1}-{completed}-{metric}'),metric)
                         row[metric]=value
                         row[metric+'_yoy']=yoy(value,previous,metric)
                     rows.append(row)
@@ -189,8 +228,8 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
         for m in range(1,13):
             row = {'month':m}
             for metric in PRODUCTS:
-                value = unpack(raw.get(f'{year}-{m}-{metric}'),metric)['mean']
-                previous = unpack(raw.get(f'{year-1}-{m}-{metric}'),metric)['mean']
+                value = native_mean(raw.get(f'{year}-{m}-{metric}'),metric)
+                previous = native_mean(raw.get(f'{year-1}-{m}-{metric}'),metric)
                 row[metric] = value
                 row[metric+'_yoy'] = yoy(value,previous,metric)
             result['months'].append(row)
@@ -219,14 +258,14 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
         result['statistics']={};regional={name:{'name':name} for name in REGIONS}
         for metric in PRODUCTS:
             image,_,projection=period_image(year,month,metric,area)
-            raw=run_chunk(lambda:grouped_statistics(image,area,projection,metric,payload['boundary']).getInfo())
-            statistics,means,_=unpack_grouped(raw,metric)
+            raw=run_chunk(lambda:province_statistics(image,projection,metric,payload['boundary']).getInfo())
+            statistics,means=unpack_provinces(raw,metric)
             result['statistics'][metric]=statistics
             for name,value in means.items():regional[name][metric]=value
             if progress:progress({**result,'status':'partial','regions':list(regional.values()),'completed_metrics':list(result['statistics'])})
         result['regions']=list(regional.values())
         result['metric_status']={m:('ready' if result['statistics'][m]['mean'] is not None else 'unavailable') for m in PRODUCTS}
-        result['regions_note']='七大区域按省级行政区归并，台湾省归入华东。首页NDVI使用MOD13A3月度1公里产品，温度使用MOD11A1；均在产品原生网格按有效像元面积加权。详细查询保留MOD13Q1原生250米。'
+        result['regions_note']='七大区域按省级行政区归并，台湾省归入华东。首页NDVI使用MOD13A3月度1公里产品，温度使用MOD11A1；均在产品原生网格按省界计算有效像元面积及加权和后汇总。详细查询保留MOD13Q1原生250米。'
         return result
     graphs = {}
     for metric in PRODUCTS:
@@ -254,6 +293,7 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
 def worker_cache_path(payload):
     identity={k:v for k,v in payload.items()}
     identity['schema']=SCHEMA;identity['visual_style']=VISUAL_STYLE;identity['datasets']=PRODUCTS
+    if payload['operation']!='map':identity['statistics_revision']='native-province-regions-v1'
     digest=hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     root=Path(os.getenv('MELON_HOME_CACHE_DIR','/tmp/melon-home-cache'))
     root.mkdir(parents=True,exist_ok=True)
@@ -361,5 +401,5 @@ if __name__=='__main__':
     boundary=json.loads(args.boundary.read_text(encoding='utf-8'))
     for operation,metric in [('map','temperature'),('map','ndvi'),('monthly','temperature'),('annual','temperature')]:
         payload={'operation':operation,'year':args.year,'month':7 if operation=='annual' else args.month,'code':'100000','metric':metric,'boundary':boundary}
-        result=cached_calculate(payload,worker.download_map)
+        result=cached_calculate(payload,worker.download_map,worker.run_gee)
         print(operation,metric,result.get('status','ready'),flush=True)
