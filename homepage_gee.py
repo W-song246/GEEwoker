@@ -370,17 +370,20 @@ def register_home_api(app, check_token, run_gee, download_map):
         operation: Literal['monthly','annual','map']
         metric: Literal['temperature','ndvi'] = 'temperature'
         code: str = Field(default='100000',pattern=r'^\d{6}$')
-        boundary: dict
+        boundary: dict | None = None
     from home_jobs import HomeJobs
     service=HomeJobs(run_gee,download_map)
     app.state.home_jobs=service
     @app.post('/research2/home/overview',dependencies=[Depends(check_token)])
     def overview(query:OverviewQuery):
         boundary = query.boundary
+        if boundary is None and query.code=='100000':
+            boundary=service.national(query.operation,query.year,query.month,query.metric)['boundary']
+        if not isinstance(boundary,dict):raise HTTPException(422,'Administrative boundary required')
         if boundary.get('type') != 'FeatureCollection' or not 1 <= len(boundary.get('features',[])) <= 500:
             raise HTTPException(422,'Invalid administrative FeatureCollection')
         # Cache hits do not need to enter the single active GEE computation slot.
-        payload=query.model_dump();path=worker_cache_path(payload)
+        payload={**query.model_dump(),'boundary':boundary};path=worker_cache_path(payload)
         if path.is_file():
             try:
                 saved=json.loads(path.read_text(encoding='utf-8'))

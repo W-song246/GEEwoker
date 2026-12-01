@@ -3,15 +3,166 @@
 Only public national cached snapshots are readable without the private Worker token.
 All arbitrary computations remain behind the original authentication dependency.
 """
-import itertools,json,logging,os,queue,threading,time
+import itertools,json,logging,os,queue,threading,time,hashlib,copy
+from contextlib import contextmanager
 from pathlib import Path
 from homepage_gee import SCHEMA,PRODUCTS,cached_calculate,worker_cache_path,full_month
+
+_priority=threading.local()
+
+@contextmanager
+def gee_priority(value):
+    previous=getattr(_priority,'value',0)
+    _priority.value=value
+    try:yield
+    finally:_priority.value=previous
+
+
+class GeeGate:
+    """One GEE computation at a time, FIFO within priority, no busy-lock 429.
+
+    Interactive regional queries precede home imagery, yearly statistics and
+    startup checks. Running GEE calls finish normally; no cancellation can make
+    us release a slot while Google's calculation is still executing.
+    """
+    def __init__(self):
+        self.condition=threading.Condition();self.waiting=[]
+        self.counter=itertools.count();self.active=False
+    def acquire(self,blocking=True,timeout=-1):
+        token=(getattr(_priority,'value',0),next(self.counter))
+        deadline=time.monotonic()+timeout if timeout>=0 else float('inf')
+        with self.condition:
+            self.waiting.append(token)
+            try:
+                while self.active or token!=min(self.waiting):
+                    remaining=deadline-time.monotonic()
+                    if not blocking or remaining<=0:return False
+                    self.condition.wait(min(remaining,30))
+                self.active=True
+                return True
+            finally:
+                self.waiting.remove(token);self.condition.notify_all()
+    def release(self):
+        with self.condition:self.active=False;self.condition.notify_all()
+    def health(self):
+        with self.condition:return {'active':self.active,'waiting':len(self.waiting),'priorities':sorted(t[0] for t in self.waiting)}
+
+
+class QueryJobs:
+    """Private, persistent, content-addressed jobs for existing explorer science."""
+    def __init__(self,run_gee,download_map,compute=None):
+        self.run_gee,self.download_map=run_gee,download_map
+        self.compute=compute or self.calculate
+        self.lock=threading.RLock();self.entries={};self.queue=queue.Queue(64)
+        self.thread=None;self.active=None;self.stop=threading.Event()
+        self.root=Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))
+        self.root.mkdir(parents=True,exist_ok=True)
+    def calculate(self,operation,query):
+        # Reuse the exact existing temperature / 250 m vegetation / paired-grid
+        # statistics and palette metadata. No resampling or substitute values.
+        from temperature_explorer_api import cached
+        return cached(query,operation,self.run_gee,self.download_map)
+    @staticmethod
+    def identity(operation,query):
+        raw=query.model_dump(mode='json') if hasattr(query,'model_dump') else query
+        return hashlib.sha256(json.dumps(['explorer-jobs-v1','approved-reference-20261130',operation,raw],sort_keys=True).encode()).hexdigest()
+    def read(self,key):
+        try:
+            saved=json.loads((self.root/(key+'.json')).read_text(encoding='utf-8'))
+            if saved['expires']>time.time():return saved['data']
+        except (ValueError,KeyError,OSError):pass
+    def status(self,key):
+        saved=self.read(key)
+        if saved is not None:return {'status':'ready','job_id':key,'cache_hit':True,'result':saved}
+        with self.lock:
+            entry=self.entries.get(key)
+            return copy.deepcopy(entry) if entry else None
+    def submit(self,operation,query):
+        key=self.identity(operation,query)
+        with self.lock:
+            entry=self.status(key)
+            if entry and (entry['status']!='failed' or entry.get('retry_at',0)>time.time()):return entry
+            if self.queue.full():return {'status':'busy','retry_after':2}
+            self.entries[key]={'status':'queued','job_id':key,'retry_after':.6}
+            self.queue.put_nowait((key,operation,query))
+            if not self.thread or not self.thread.is_alive():
+                self.thread=threading.Thread(target=self.work,name='interactive-gee-jobs',daemon=True);self.thread.start()
+            return self.entries[key].copy()
+    def work(self):
+        while not self.stop.is_set():
+            try:key,operation,query=self.queue.get(timeout=.5)
+            except queue.Empty:continue
+            self.active=key;began=time.monotonic()
+            try:
+                with self.lock:self.entries[key]={'status':'running','job_id':key,'retry_after':.6}
+                for attempt in range(3):
+                    try:
+                        with gee_priority(0):result=self.compute(operation,query)
+                        break
+                    except Exception as error:
+                        detail=getattr(error,'detail',{})
+                        reason=str(detail.get('message','') if isinstance(detail,dict) else detail).lower()
+                        retryable=getattr(error,'status_code',0) in (429,503) or any(s in reason for s in ('429','too many concurrent','temporarily','503','timed out','timeout','connection reset','deadline exceeded'))
+                        if not retryable or attempt==2:raise
+                        with self.lock:self.entries[key]={'status':'retrying','job_id':key,'retry_after':1}
+                        if self.stop.wait(2*(attempt+1)):raise RuntimeError('Worker stopping')
+                # Persist the original GEE response including its provenance, PNG,
+                # native resolution and quality metadata before announcing ready.
+                lifetime=6*3600
+                try:
+                    from datetime import date
+                    raw=query.model_dump(mode='json') if hasattr(query,'model_dump') else query
+                    if (date.today()-date.fromisoformat(raw['end'])).days>62:lifetime=30*86400
+                except (KeyError,ValueError,TypeError):pass
+                path=self.root/(key+'.json');temp=path.with_suffix('.tmp')
+                temp.write_text(json.dumps({'expires':time.time()+lifetime,'data':result},allow_nan=False),encoding='utf-8');os.replace(temp,path)
+                elapsed=round(time.monotonic()-began,3)
+                with self.lock:self.entries[key]={'status':'ready','job_id':key,'result':result,'compute_seconds':elapsed,'cache_hit':False}
+                logging.getLogger('uvicorn.error').info('GEE interactive %s ready in %.3fs',operation,elapsed)
+            except Exception as error:
+                # Never return raw exception text that might contain credentials.
+                detail=getattr(error,'detail',None)
+                message=detail if isinstance(detail,str) and getattr(error,'status_code',None)==422 else '真实 GEE 计算未完成，请稍后重试。'
+                with self.lock:self.entries[key]={'status':'failed','job_id':key,'message':message,'error_type':type(error).__name__,'retry_at':time.time()+5}
+                logging.getLogger('uvicorn.error').warning('GEE interactive %s failed: %s',operation,type(error).__name__)
+            finally:
+                self.active=None;self.queue.task_done()
+                with self.lock:
+                    if len(self.entries)>256:
+                        for old in list(self.entries):
+                            if len(self.entries)<=192:break
+                            if self.entries[old]['status'] in ('ready','failed'):self.entries.pop(old)
+    def health(self):return {'revision':1,'active':bool(self.active),'queued':self.queue.qsize(),'persistent':True}
+
+
+def register_query_jobs(app,check_token,run_gee,download_map):
+    from fastapi import Depends,HTTPException
+    from temperature_explorer_api import ExplorerQuery,PointQuery,RelationshipQuery,city
+    from pydantic import ValidationError
+    service=QueryJobs(run_gee,download_map);app.state.query_jobs=service
+    @app.post('/research2/explorer/jobs/{operation}',dependencies=[Depends(check_token)])
+    def submit(operation:str,body:dict):
+        models={'region':ExplorerQuery,'point':PointQuery,'history':ExplorerQuery,'relationship':RelationshipQuery}
+        if operation not in models:raise HTTPException(404,'Unknown operation')
+        try:query=models[operation].model_validate(body)
+        except ValidationError:raise HTTPException(422,'Invalid query parameters') from None
+        city.validate_period(query)
+        if operation=='relationship' and (query.longitude is None)!=(query.latitude is None):raise HTTPException(422,'经纬度需要同时提供。')
+        return service.submit(operation,query)
+    @app.get('/research2/explorer/jobs/{key}',dependencies=[Depends(check_token)])
+    def status(key:str):
+        import re
+        if not re.fullmatch('[0-9a-f]{64}',key):raise HTTPException(404)
+        result=service.status(key)
+        if result is None:raise HTTPException(404,'Job is not cached; resubmit the same query')
+        return result
 
 class HomeJobs:
     def __init__(self,run_gee,download_map):
         self.run_gee,self.download_map=run_gee,download_map
         self.lock=threading.RLock();self.entries={};self.queue=queue.PriorityQueue()
         self.counter=itertools.count();self.stop=threading.Event();self.thread=None
+        self.threads=[];self.running=set();self.local=threading.local();self.active_jobs={}
         self.active=None;self.started_at=None;self.phase='idle';self.chunks=0
         self.boundary_path=Path(__file__).resolve().parent/'home_national_boundaries.json'
 
@@ -36,7 +187,8 @@ class HomeJobs:
         if entry:return entry.copy()
         return {'status':'not_precomputed','schema':SCHEMA,'message':'该年月尚未预计算。'}
 
-    def get(self,payload):
+    def get(self,payload,priority=None):
+        priority=priority if priority is not None else (20 if payload['operation']=='annual' else 5)
         if payload['operation']!='annual' and not full_month(payload['year'],payload['month']):
             return {'status':'unavailable','message':'该月份没有完整数据。'}
         saved=self.read(payload)
@@ -44,12 +196,18 @@ class HomeJobs:
         key=str(worker_cache_path(payload))
         with self.lock:
             previous=self.entries.get(key)
-            if previous and (previous['status'] in ('loading','partial') or previous.get('retry_at',0)>time.time()):return previous.copy()
-            if self.queue.qsize()>=24:return {'status':'busy','retry_after':3}
-            self.entries[key]={'status':'loading','retry_after':1,'schema':SCHEMA}
-            self.queue.put((2 if payload['operation']=='annual' else 0,next(self.counter),key,payload))
+            if previous and (previous['status'] in ('loading','partial') or previous.get('retry_at',0)>time.time()):
+                if priority<previous.get('priority',priority) and key not in self.running:
+                    previous['priority']=priority
+                    self.queue.put((priority,next(self.counter),key,payload))
+                return previous.copy()
+            if self.queue.qsize()>=64:return {'status':'busy','retry_after':3}
+            self.entries[key]={'status':'loading','retry_after':1,'schema':SCHEMA,'priority':priority}
+            self.queue.put((priority,next(self.counter),key,payload))
             if not self.thread or not self.thread.is_alive():
-                self.thread=threading.Thread(target=self.work,name='national-gee-cache',daemon=True);self.thread.start()
+                self.threads=[threading.Thread(target=self.work,name='national-gee-cache-'+str(i),daemon=True) for i in range(2)]
+                self.thread=self.threads[0]
+                for thread in self.threads:thread.start()
             return self.entries[key].copy()
 
     def slot(self,operation):
@@ -63,7 +221,8 @@ class HomeJobs:
                     self.phase='gee_request'
                     result=operation();self.chunks+=1;self.phase='between_requests'
                     return result
-                return self.run_gee(execute)
+                with gee_priority(getattr(self.local,'priority',10)):
+                    return self.run_gee(execute)
             except Exception as error:
                 if getattr(error,'status_code',None)!=429:raise
                 self.stop.wait(2)
@@ -71,14 +230,21 @@ class HomeJobs:
 
     def work(self):
         while not self.stop.is_set():
-            try:_,_,key,payload=self.queue.get(timeout=1)
+            try:priority,_,key,payload=self.queue.get(timeout=1)
             except queue.Empty:continue
+            with self.lock:
+                entry=self.entries.get(key,{})
+                if key in self.running or entry.get('status') not in ('loading','partial') or entry.get('priority',priority)<priority:
+                    self.queue.task_done();continue
+                self.running.add(key)
+                self.active_jobs[key]={'operation':payload['operation'],'year':payload['year'],'month':payload['month'],'metric':payload['metric'],'priority':priority,'started_at':time.time()}
+            self.local.priority=priority
             began=time.monotonic()
             self.active={k:payload[k] for k in ('operation','year','month','metric')};self.started_at=time.time();self.chunks=0
             try:
                 self.slot(lambda:None) # Initialize authenticated EE before graph construction.
                 def progress(data):
-                    with self.lock:self.entries[key]={**data,'retry_after':2}
+                    with self.lock:self.entries[key]={**data,'retry_after':2,'priority':priority}
                 result=cached_calculate(payload,self.download_map,self.slot,progress)
                 result.setdefault('status','ready');result['compute_seconds']=round(time.monotonic()-began,3)
                 with self.lock:self.entries[key]=result
@@ -88,11 +254,13 @@ class HomeJobs:
                 detail=getattr(error,'detail',{})
                 reason=detail.get('message','') if isinstance(detail,dict) else ''
                 logging.getLogger('uvicorn.error').error('National %s failed (%s): %s',payload['operation'],type(error).__name__,reason)
-                with self.lock:self.entries[key]={'status':'unavailable','schema':SCHEMA,'retry_at':time.time()+30,'message':'真实 GEE 计算未完成，请稍后重试。','error_type':detail.get('error_type',type(error).__name__) if isinstance(detail,dict) else type(error).__name__,'reason':reason[:350]}
-            finally:self.active=None;self.phase='idle';self.queue.task_done()
+                with self.lock:self.entries[key]={'status':'unavailable','schema':SCHEMA,'retry_at':time.time()+30,'message':'真实 GEE 计算未完成，正在自动重试。','retryable':True,'error_type':detail.get('error_type',type(error).__name__) if isinstance(detail,dict) else type(error).__name__,'reason':reason[:350]}
+            finally:
+                with self.lock:self.running.discard(key);self.active_jobs.pop(key,None)
+                self.active=None;self.phase='idle';self.queue.task_done()
 
     def health(self):
-        return {'revision':3,'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
+        return {'revision':4,'active_jobs':list(self.active_jobs.values()),'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
                 'phase':self.phase,'completed_requests':self.chunks,'queued':self.queue.qsize(),
                 'thread_alive':bool(self.thread and self.thread.is_alive())}
 
@@ -102,4 +270,10 @@ class HomeJobs:
             self.get(self.national(operation,2025,7,metric))
         # A single preceding-year comparison is useful for immediate time switching;
         # never load all 27 years at startup.
-        for metric in PRODUCTS:self.get(self.national('map',2024,7,metric))
+        for metric in PRODUCTS:self.get(self.national('map',2024,7,metric),priority=30)
+        # Build the initially displayed year only, behind all interactive work.
+        # Other years remain on-demand; never fan out 27 years at page startup.
+        if os.getenv('MELON_HOME_WARM_YEAR','1')!='0':
+            for month in range(1,13):
+                self.get(self.national('monthly',2025,month,'temperature'),priority=30)
+                for metric in PRODUCTS:self.get(self.national('map',2025,month,metric),priority=30)

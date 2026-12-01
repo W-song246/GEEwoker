@@ -35,7 +35,8 @@ async def lifespan(application):
 app = FastAPI(title="GEE temperature worker", docs_url=None, redoc_url=None,
               lifespan=lifespan)
 logger = logging.getLogger("uvicorn.error")
-gee_lock = threading.Lock()
+from home_jobs import GeeGate, gee_priority, register_query_jobs
+gee_lock = GeeGate()
 gee_ready = False
 gee_connection = "not_started"
 map_check = {"status": "not_started"}
@@ -105,10 +106,10 @@ def safe_error_message(error):
 
 
 def run_gee(operation):
-    """免费实例先一次处理一个 GEE 查询，避免同时占满配额和内存。"""
-    if not gee_lock.acquire(blocking=False):
-        raise HTTPException(429, detail="A query is running. Try again later.",
-                            headers={"Retry-After": "15"})
+    """一次执行一个 GEE 计算；前台查询优先，后台统计在请求间让出。"""
+    if not gee_lock.acquire(timeout=600):
+        raise HTTPException(503, detail="GEE queue is busy; the request can be retried.",
+                            headers={"Retry-After": "2"})
     stage = "initialize_gee"
     try:
         initialize_gee()
@@ -135,7 +136,7 @@ def health():
     return {"status": "ok", "service": "gee-worker", "api_version": 12,
             "capabilities": ["center-temperature-30km-v1", "center-history-30km-v1",
                                "city-boundary-temperature-v1", "temperature-explorer-v1", "vegetation-ndvi-v1", "temperature-vegetation-relationship-v1"],
-            "home_api": "melon-home-v1-eco25-a3-final", "home_state":app.state.home_jobs.health(), "gee_initialized": gee_ready, "gee_connection": gee_connection,
+            "home_api": "melon-home-v1-eco26-fair-jobs", "query_jobs":app.state.query_jobs.health(), "gee_queue":gee_lock.health(), "home_state":app.state.home_jobs.health(), "gee_initialized": gee_ready, "gee_connection": gee_connection,
             "map_check": map_check, "history_check": history_check, "vegetation_check": vegetation_check}
 
 
@@ -175,12 +176,22 @@ def check_gee_connection():
 
 
 def startup_gee_check():
+    with gee_priority(30):
+        return startup_gee_check_impl()
+
+
+def startup_gee_check_impl():
     try:
         check_gee_connection()
     except HTTPException as error:
         logger.error("GEE_AUTO_CHECK_FAILED: %s", json.dumps(error.detail, ensure_ascii=False))
     else:
         logger.info("GEE_AUTO_CHECK_OK: connected to Google Earth Engine")
+        if os.getenv("MELON_GEE_FULL_STARTUP_CHECK", "0") != "1":
+            map_check.update(status="on_demand")
+            history_check.update(status="on_demand")
+            vegetation_check.update(status="on_demand")
+            return
         map_check.clear()
         map_check.update(status="checking")
         try:
@@ -638,7 +649,9 @@ register_city_api(app, check_token, run_gee, download_map)
 
 from temperature_explorer_api import register_explorer_api
 register_explorer_api(app, check_token, run_gee, download_map)
+register_query_jobs(app, check_token, run_gee, download_map)
 
 # MELON_HOME_ECO23
 from homepage_gee import register_home_api
 register_home_api(app, check_token, run_gee, download_map)
+
