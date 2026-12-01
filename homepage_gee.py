@@ -217,12 +217,38 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
         result['statistics']={};regional={name:{'name':name} for name in REGIONS}
         for metric in PRODUCTS:
             image,_,projection=period_image(year,month,metric,area)
-            raw=run_chunk(lambda:grouped_statistics(image,area,projection,metric,payload['boundary']).getInfo())
-            statistics,means,_=unpack_grouped(raw,metric)
+            if metric=='ndvi':
+                # The 250 m national grouping exceeds the interactive GEE memory/time
+                # budget. Reduce disjoint real provinces on the SAME native grid,
+                # persist each result, and sum areas/weighted numerators exactly.
+                # Never downsample the NDVI values or derive statistics from PNGs.
+                total={'valid_area':0,'weighted_sum':0,**{'class_'+str(i):0 for i in range(5)}}
+                local={name:{'valid_area':0,'weighted_sum':0} for name in REGIONS}
+                for feature in payload['boundary']['features']:
+                    code=str(feature.get('properties',{}).get('adcode',''))
+                    name=next((name for name,prefixes in REGIONS.items() if code[:2] in prefixes),None)
+                    if name is None:continue
+                    part=worker_cache_path({**payload,'operation':'ndvi-province-statistics','province':code})
+                    raw=None
+                    try:
+                        doc=json.loads(part.read_text(encoding='utf-8'))
+                        if doc['expires']>time.time():raw=doc['data']
+                    except (OSError,ValueError,KeyError):pass
+                    if raw is None:
+                        geometry=ee.Geometry(feature['geometry'])
+                        raw=run_chunk(lambda:weighted_statistics(image,geometry,projection,metric).getInfo())
+                        temporary=part.with_suffix('.tmp');temporary.write_text(json.dumps({'expires':time.time()+cache_seconds(payload),'data':raw},allow_nan=False),encoding='utf-8');os.replace(temporary,part)
+                    for key in total:total[key]+=raw.get(key) or 0
+                    for key in local[name]:local[name][key]+=raw.get(key) or 0
+                statistics=unpack(total,metric);means={name:unpack(raw,metric)['mean'] for name,raw in local.items()}
+            else:
+                raw=run_chunk(lambda:grouped_statistics(image,area,projection,metric,payload['boundary']).getInfo())
+                statistics,means,_=unpack_grouped(raw,metric)
             result['statistics'][metric]=statistics
             for name,value in means.items():regional[name][metric]=value
+            if progress:progress({**result,'status':'partial','regions':list(regional.values()),'completed_metrics':list(result['statistics'])})
         result['regions']=list(regional.values())
-        result['regions_note']='七大区域按省级行政区归并，台湾省归入华东；分区在产品原生网格栅格化。均值和等级占比按有效像元面积加权。'
+        result['regions_note']='七大区域按省级行政区归并，台湾省归入华东。NDVI按原生250米网格分省计算有效面积及加权和后汇总，温度按原生网格分区。'
         return result
     graphs = {}
     for metric in PRODUCTS:
