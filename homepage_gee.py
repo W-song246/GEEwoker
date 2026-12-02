@@ -441,8 +441,40 @@ def canonical_feature(city_name,district=None):
     return feature,'DataV/'+code+'.json'
 
 
+def paired_daynight_image(query,area,projection):
+    """MOD11A1 day/night pairs from the same date and the same native pixel."""
+    import ee
+    from datetime import timedelta
+    def prepare(raw):
+        def band(value,quality):
+            qc=raw.select(quality)
+            good=qc.bitwiseAnd(3).eq(0).And(qc.rightShift(6).bitwiseAnd(3).lte(1))
+            return raw.select(value).multiply(.02).subtract(273.15).updateMask(good)
+        day=band('LST_Day_1km','QC_Day');night=band('LST_Night_1km','QC_Night')
+        common=day.mask().And(night.mask())
+        return ee.Image.cat([day.rename('day_c'),night.rename('night_c'),day.subtract(night).rename('difference_c')]).updateMask(common).copyProperties(raw,['system:time_start'])
+    source=ee.ImageCollection(PRODUCTS['temperature']).filterDate(query.start.isoformat(),(query.end+timedelta(days=1)).isoformat()).filterBounds(area)
+    pairs=source.map(prepare)
+    # A masked seed preserves band names when no source images are published.
+    seed=ee.Image.constant([0,0,0]).rename(['day_c','night_c','difference_c']).updateMask(ee.Image.constant(0)).setDefaultProjection(projection)
+    return pairs.merge(ee.ImageCollection([seed])).mean().setDefaultProjection(projection)
+
+
+def paired_evi_image(query,area,projection):
+    import ee,vegetation_explorer_api as vegetation
+    from datetime import timedelta
+    def prepare(raw):
+        selected=vegetation.selected_observation(raw,query)
+        evi=raw.select('EVI').multiply(.0001).rename('EVI')
+        good=raw.select('EVI').gte(-2000).And(raw.select('EVI').lte(10000)).And(selected.mask())
+        return ee.Image.cat([selected.rename('NDVI'),evi]).updateMask(good).set('period_end_exclusive',vegetation.period_end(raw).millis())
+    pairs=ee.ImageCollection(vegetation.DATASET).filterDate((query.start-timedelta(days=15)).isoformat(),(query.end+timedelta(days=1)).isoformat()).filterBounds(area).map(prepare).filter(ee.Filter.gt('period_end_exclusive',ee.Date(query.start.isoformat()).millis()))
+    seed=ee.Image.constant([0,0]).rename(['NDVI','EVI']).updateMask(ee.Image.constant(0)).setDefaultProjection(projection)
+    return pairs.merge(ee.ImageCollection([seed])).mean().setDefaultProjection(projection)
+
+
 def query_overview_statistics(query):
-    """Native-grid pixel-area classes; supplementary, never blocks primary maps."""
+    """Native-grid classes, subregions and optional paired daytime/nighttime LST."""
     import ee,city_boundary_api as city,temperature_explorer_api as temperature,vegetation_explorer_api as vegetation
     metric=query.metric;module=vegetation if metric=='ndvi' else temperature
     feature,filename=city.city_boundary(query.city,query.district);area=ee.Geometry(feature['geometry'])
@@ -458,21 +490,48 @@ def query_overview_statistics(query):
     for index,(lower,upper) in enumerate(zip(edges,edges[1:])):
         mask=value.lt(upper) if index==0 else value.gte(lower) if index==4 else value.gte(lower).And(value.lt(upper))
         bands.append(valid.updateMask(mask).rename('class_'+str(index)))
+    fields=['weighted_sum','valid_area']
+    county_bands=[value.multiply(valid).rename('weighted_sum'),valid]
+    paired_graph=ee.Dictionary({});paired=None
+    if metric=='temperature':
+        paired=paired_daynight_image(query,area,projection)
+        paired_area=ee.Image.pixelArea().updateMask(paired.select('day_c').mask()).rename('paired_area')
+        pair_bands=[paired_area]
+        for source,target in [('day_c','day_weighted'),('night_c','night_weighted'),('difference_c','difference_weighted')]:pair_bands.append(paired.select(source).multiply(paired_area).rename(target))
+        delta=paired.select('difference_c');delta_edges=[None,0,5,10,15,None];delta_bands=[]
+        for i in range(5):
+            mask=delta.lt(delta_edges[i+1]) if i==0 else delta.gte(delta_edges[i]) if i==4 else delta.gte(delta_edges[i]).And(delta.lt(delta_edges[i+1]))
+            delta_bands.append(paired_area.updateMask(mask).rename('difference_class_'+str(i)))
+        pair_stats=ee.Image.cat(pair_bands+delta_bands)
+        paired_graph=pair_stats.reduceRegion(reducer=ee.Reducer.sum(),geometry=area,crs=projection,maxPixels=1e9,tileScale=4)
+        fields+=['paired_area','day_weighted','night_weighted','difference_weighted'];county_bands+=pair_bands
     sums_graph=ee.Image.cat(bands).reduceRegion(reducer=ee.Reducer.sum(),geometry=area,crs=projection,maxPixels=1e9,tileScale=4)
-    children=canonical_children(str(feature['properties']['adcode']))
+    # A slow/missing child outline must not discard genuine full-region statistics.
+    try:children=canonical_children(str(feature['properties']['adcode']))
+    except (OSError,ValueError,KeyError):children=[]
     county_graph=ee.List([])
     if children:
-        fields=['weighted_sum','valid_area']
-        county_image=ee.Image.cat([value.multiply(valid).rename('weighted_sum'),valid]).clip(area)
+        county_image=ee.Image.cat(county_bands).clip(area)
         table=county_image.reduceRegions(collection=ee.FeatureCollection({'type':'FeatureCollection','features':children}),reducer=ee.Reducer.sum().forEach(fields),crs=projection,tileScale=4)
         county_graph=table.toList(len(children)).map(lambda f:ee.Feature(f).toDictionary(['name','adcode']+fields))
-    raw=ee.Dictionary({'totals':sums_graph,'regions':county_graph}).getInfo()
-    sums=raw.get('totals') or {}
-    total=sums.get('valid_area') or 0
+    evi_pairs=ee.List([])
+    if metric=='ndvi' and not str(feature['properties']['adcode']).endswith('00'):
+        paired_evi=paired_evi_image(query,area,projection)
+        evi_pairs=paired_evi.sample(region=area,projection=projection,numPixels=600,seed=7,dropNulls=True,tileScale=4,geometries=False).reduceColumns(ee.Reducer.toList(2),['NDVI','EVI']).get('list')
+    raw=ee.Dictionary({'totals':sums_graph,'regions':county_graph,'daynight':paired_graph,'evi_pairs':evi_pairs}).getInfo()
+    sums=raw.get('totals') or {};total=sums.get('valid_area') or 0
     classes=[{'lower':edges[i] if i else None,'upper':edges[i+1] if i<4 else None,'area_m2':sums.get('class_'+str(i)) or 0,'percent':(sums.get('class_'+str(i)) or 0)/total*100 if total else None} for i in range(5)]
-    regions=[{'name':r.get('name'),'code':str(r.get('adcode','')),'mean':r.get('weighted_sum',0)/r['valid_area'] if r.get('valid_area') else None,'valid_area_m2':r.get('valid_area') or 0} for r in raw.get('regions',[])]
-    return {**module.metadata(query,'overview'),'feature':feature,'boundary_file':filename,'boundary_revision':BOUNDARY_REVISION,
-            'classes':classes,'regions':regions,'valid_area_m2':total,'method':'Native product grid; pixelArea weighted valid-pixel classes and child-region means; original QC and observation dates'}
+    def pair_values(row):
+        weight=row.get('paired_area') or 0
+        return {'day_mean_c':row.get('day_weighted',0)/weight if weight else None,'night_mean_c':row.get('night_weighted',0)/weight if weight else None,'difference_c':row.get('difference_weighted',0)/weight if weight else None,'valid_area_m2':weight}
+    regions=[{'name':r.get('name'),'code':str(r.get('adcode','')),'mean':r.get('weighted_sum',0)/r['valid_area'] if r.get('valid_area') else None,'valid_area_m2':r.get('valid_area') or 0,**({'daynight':pair_values(r)} if metric=='temperature' else {})} for r in raw.get('regions',[])]
+    night=pair_values(raw.get('daynight') or {}) if metric=='temperature' else None
+    if night is not None:
+        pair_total=night['valid_area_m2'];night['classes']=[{'percent':((raw.get('daynight') or {}).get('difference_class_'+str(i)) or 0)/pair_total*100 if pair_total else None} for i in range(5)]
+    return {**module.metadata(query,'overview'),'feature':feature,'boundary_file':filename,'boundary_revision':BOUNDARY_REVISION,'overview_revision':3,
+            'classes':classes,'regions':regions,'valid_area_m2':total,'daynight':night,'evi_pairs':[{'ndvi':p[0],'evi':p[1]} for p in (raw.get('evi_pairs') or [])],
+            'method':'Native product grid; pixelArea weighted valid classes and child-region means; original QC and observation dates',
+            'daynight_method':'MOD11A1 LST_Day_1km/QC_Day and LST_Night_1km/QC_Night; QA bits 0-1 = 0, error bits 6-7 <= 1; same-date same-pixel common mask, native grid, pixelArea weighted period means; difference is paired day minus night (not maximum minus minimum)' if metric=='temperature' else None}
 
 
 def canonical_children(code):
