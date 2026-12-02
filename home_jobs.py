@@ -6,7 +6,7 @@ All arbitrary computations remain behind the original authentication dependency.
 import itertools,json,logging,os,queue,threading,time,hashlib,copy
 from contextlib import contextmanager
 from pathlib import Path
-from homepage_gee import SCHEMA,PRODUCTS,cached_calculate,worker_cache_path,full_month
+from homepage_gee import SCHEMA,PRODUCTS,cached_calculate,worker_cache_path,full_month,national_history_plan
 
 _priority=threading.local()
 
@@ -19,33 +19,38 @@ def gee_priority(value):
 
 
 class GeeGate:
-    """One GEE computation at a time, FIFO within priority, no busy-lock 429.
+    """Bounded GEE computations, FIFO within priority, no busy-lock 429.
 
     Interactive regional queries precede home imagery, yearly statistics and
     startup checks. Running GEE calls finish normally; no cancellation can make
     us release a slot while Google's calculation is still executing.
     """
-    def __init__(self):
+    def __init__(self,capacity=None):
         self.condition=threading.Condition();self.waiting=[]
-        self.counter=itertools.count();self.active=False
+        self.counter=itertools.count();self.owners={}
+        self.capacity=max(1,min(2,capacity or int(os.getenv('MELON_GEE_CONCURRENCY','2'))))
     def acquire(self,blocking=True,timeout=-1):
         token=(getattr(_priority,'value',0),next(self.counter))
+        def rank(item):return ((item[0]() if callable(item[0]) else item[0]),item[1])
         deadline=time.monotonic()+timeout if timeout>=0 else float('inf')
         with self.condition:
             self.waiting.append(token)
             try:
-                while self.active or token!=min(self.waiting):
+                # Background work can use only one slot, leaving the other for
+                # interactive queries. At most two Google requests execute.
+                while (len(self.owners)>=self.capacity or token!=min(self.waiting,key=rank)
+                       or (rank(token)[0]>0 and any(p>0 for p in self.owners.values()))):
                     remaining=deadline-time.monotonic()
                     if not blocking or remaining<=0:return False
-                    self.condition.wait(min(remaining,30))
-                self.active=True
+                    self.condition.wait(min(remaining,.2 if callable(token[0]) else 30))
+                self.owners[threading.get_ident()]=rank(token)[0]
                 return True
             finally:
                 self.waiting.remove(token);self.condition.notify_all()
     def release(self):
-        with self.condition:self.active=False;self.condition.notify_all()
+        with self.condition:self.owners.pop(threading.get_ident(),None);self.condition.notify_all()
     def health(self):
-        with self.condition:return {'active':self.active,'waiting':len(self.waiting),'priorities':sorted(t[0] for t in self.waiting)}
+        with self.condition:return {'active':bool(self.owners),'active_requests':len(self.owners),'capacity':self.capacity,'background_limit':1,'waiting':len(self.waiting),'priorities':sorted(t[0]() if callable(t[0]) else t[0] for t in self.waiting)}
 
 
 class QueryJobs:
@@ -54,7 +59,7 @@ class QueryJobs:
         self.run_gee,self.download_map=run_gee,download_map
         self.compute=compute or self.calculate
         self.lock=threading.RLock();self.entries={};self.queue=queue.Queue(64)
-        self.thread=None;self.active=None;self.stop=threading.Event()
+        self.thread=None;self.active=set();self.stop=threading.Event()
         self.root=Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))
         self.root.mkdir(parents=True,exist_ok=True)
     def calculate(self,operation,query):
@@ -76,6 +81,8 @@ class QueryJobs:
         if saved is not None:return {'status':'ready','job_id':key,'cache_hit':True,'result':saved}
         with self.lock:
             entry=self.entries.get(key)
+            if entry and entry.get('status')=='ready' and entry.get('expires',0)<=time.time():
+                self.entries.pop(key,None);entry=None
             return copy.deepcopy(entry) if entry else None
     def submit(self,operation,query):
         key=self.identity(operation,query)
@@ -86,18 +93,21 @@ class QueryJobs:
             self.entries[key]={'status':'queued','job_id':key,'retry_after':.6}
             self.queue.put_nowait((key,operation,query))
             if not self.thread or not self.thread.is_alive():
-                self.thread=threading.Thread(target=self.work,name='interactive-gee-jobs',daemon=True);self.thread.start()
+                threads=[threading.Thread(target=self.work,name='interactive-gee-jobs-'+str(i),daemon=True) for i in range(2)]
+                self.thread=threads[0]
+                for thread in threads:thread.start()
             return self.entries[key].copy()
     def work(self):
         while not self.stop.is_set():
             try:key,operation,query=self.queue.get(timeout=.5)
             except queue.Empty:continue
-            self.active=key;began=time.monotonic()
+            with self.lock:self.active.add(key)
+            began=time.monotonic()
             try:
                 with self.lock:self.entries[key]={'status':'running','job_id':key,'retry_after':.6}
                 for attempt in range(3):
                     try:
-                        with gee_priority(0):result=self.compute(operation,query)
+                        with gee_priority(10 if operation=='relationship' else 0):result=self.compute(operation,query)
                         break
                     except Exception as error:
                         detail=getattr(error,'detail',{})
@@ -117,7 +127,7 @@ class QueryJobs:
                 path=self.root/(key+'.json');temp=path.with_suffix('.tmp')
                 temp.write_text(json.dumps({'expires':time.time()+lifetime,'data':result},allow_nan=False),encoding='utf-8');os.replace(temp,path)
                 elapsed=round(time.monotonic()-began,3)
-                with self.lock:self.entries[key]={'status':'ready','job_id':key,'result':result,'compute_seconds':elapsed,'cache_hit':False}
+                with self.lock:self.entries[key]={'status':'ready','job_id':key,'result':result,'compute_seconds':elapsed,'cache_hit':False,'expires':time.time()+lifetime}
                 logging.getLogger('uvicorn.error').info('GEE interactive %s ready in %.3fs',operation,elapsed)
             except Exception as error:
                 # Never return raw exception text that might contain credentials.
@@ -126,13 +136,15 @@ class QueryJobs:
                 with self.lock:self.entries[key]={'status':'failed','job_id':key,'message':message,'error_type':type(error).__name__,'retry_at':time.time()+5}
                 logging.getLogger('uvicorn.error').warning('GEE interactive %s failed: %s',operation,type(error).__name__)
             finally:
-                self.active=None;self.queue.task_done()
+                with self.lock:self.active.discard(key)
+                self.queue.task_done()
                 with self.lock:
                     if len(self.entries)>256:
                         for old in list(self.entries):
                             if len(self.entries)<=192:break
                             if self.entries[old]['status'] in ('ready','failed'):self.entries.pop(old)
-    def health(self):return {'revision':1,'active':bool(self.active),'queued':self.queue.qsize(),'persistent':True}
+    def health(self):
+        with self.lock:return {'revision':2,'active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize(),'persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):
@@ -163,6 +175,7 @@ class HomeJobs:
         self.lock=threading.RLock();self.entries={};self.queue=queue.PriorityQueue()
         self.counter=itertools.count();self.stop=threading.Event();self.thread=None
         self.threads=[];self.running=set();self.local=threading.local();self.active_jobs={}
+        self.history={'running':False,'ready_jobs':0,'total_jobs':0,'active':None}
         self.active=None;self.started_at=None;self.phase='idle';self.chunks=0
         self.boundary_path=Path(__file__).resolve().parent/'home_national_boundaries.json'
 
@@ -197,9 +210,9 @@ class HomeJobs:
         with self.lock:
             previous=self.entries.get(key)
             if previous and (previous['status'] in ('loading','partial') or previous.get('retry_at',0)>time.time()):
-                if priority<previous.get('priority',priority) and key not in self.running:
+                if priority<previous.get('priority',priority):
                     previous['priority']=priority
-                    self.queue.put((priority,next(self.counter),key,payload))
+                    if key not in self.running:self.queue.put((priority,next(self.counter),key,payload))
                 return previous.copy()
             if self.queue.qsize()>=64:return {'status':'busy','retry_after':3}
             self.entries[key]={'status':'loading','retry_after':1,'schema':SCHEMA,'priority':priority}
@@ -221,7 +234,9 @@ class HomeJobs:
                     self.phase='gee_request'
                     result=operation();self.chunks+=1;self.phase='between_requests'
                     return result
-                with gee_priority(getattr(self.local,'priority',10)):
+                def live_priority():
+                    with self.lock:return self.entries.get(getattr(self.local,'key',''),{}).get('priority',getattr(self.local,'priority',10))
+                with gee_priority(live_priority):
                     return self.run_gee(execute)
             except Exception as error:
                 if getattr(error,'status_code',None)!=429:raise
@@ -239,12 +254,13 @@ class HomeJobs:
                 self.running.add(key)
                 self.active_jobs[key]={'operation':payload['operation'],'year':payload['year'],'month':payload['month'],'metric':payload['metric'],'priority':priority,'started_at':time.time()}
             self.local.priority=priority
+            self.local.key=key
             began=time.monotonic()
             self.active={k:payload[k] for k in ('operation','year','month','metric')};self.started_at=time.time();self.chunks=0
             try:
                 self.slot(lambda:None) # Initialize authenticated EE before graph construction.
                 def progress(data):
-                    with self.lock:self.entries[key]={**data,'retry_after':2,'priority':priority}
+                    with self.lock:self.entries[key]={**data,'retry_after':2,'priority':min(priority,self.entries.get(key,{}).get('priority',priority))}
                 result=cached_calculate(payload,self.download_map,self.slot,progress)
                 result.setdefault('status','ready');result['compute_seconds']=round(time.monotonic()-began,3)
                 with self.lock:self.entries[key]=result
@@ -260,7 +276,7 @@ class HomeJobs:
                 self.active=None;self.phase='idle';self.queue.task_done()
 
     def health(self):
-        return {'revision':4,'active_jobs':list(self.active_jobs.values()),'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
+        return {'revision':5,'history_precompute':self.history.copy(),'active_jobs':list(self.active_jobs.values()),'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
                 'phase':self.phase,'completed_requests':self.chunks,'queued':self.queue.qsize(),
                 'thread_alive':bool(self.thread and self.thread.is_alive())}
 
@@ -273,7 +289,24 @@ class HomeJobs:
         for metric in PRODUCTS:self.get(self.national('map',2024,7,metric),priority=30)
         # Build the initially displayed year only, behind all interactive work.
         # Other years remain on-demand; never fan out 27 years at page startup.
-        if os.getenv('MELON_HOME_WARM_YEAR','1')!='0':
-            for month in range(1,13):
-                self.get(self.national('monthly',2025,month,'temperature'),priority=30)
-                for metric in PRODUCTS:self.get(self.national('map',2025,month,metric),priority=30)
+        if os.getenv('MELON_HOME_WARM_HISTORY','1')!='0':
+            threading.Thread(target=self.precompute_history,name='national-history-2015-2026',daemon=True).start()
+
+    def precompute_history(self):
+        plan=list(national_history_plan())
+        with self.lock:self.history.update(running=True,total_jobs=len(plan),start_year=2015,end_year=2026,missing_jobs=0)
+        for operation,year,month,metric in plan:
+            if self.stop.is_set():return
+            task=dict(operation=operation,year=year,month=month,metric=metric)
+            with self.lock:self.history['active']=task
+            payload=self.national(operation,year,month,metric);deadline=time.monotonic()+1200
+            while not self.stop.is_set() and time.monotonic()<deadline:
+                data=self.get(payload,priority=40)
+                if data.get('status','ready')=='ready':
+                    with self.lock:self.history['ready_jobs']+=1
+                    break
+                if data.get('status')=='unavailable':
+                    with self.lock:self.history['missing_jobs']+=1
+                    break
+                if self.stop.wait(2):return
+        with self.lock:self.history.update(running=False,active=None)

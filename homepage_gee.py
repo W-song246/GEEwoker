@@ -191,6 +191,33 @@ def map_grid(boundary):
     return [[south,west],[north,east]],grid
 
 
+def national_history_plan(today=None):
+    today=today or datetime.now(ZoneInfo('Asia/Shanghai')).date()
+    years=[2025]+[year for year in range(min(2026,today.year),2014,-1) if year!=2025]
+    for year in years:
+        months=sorted((m for m in range(1,13) if full_month(year,m,today)),key=lambda m:abs(m-7) if year==2025 else -m)
+        for month in months:
+            for operation,metric in [('map','temperature'),('map','ndvi'),('monthly','temperature')]:
+                yield operation,year,month,metric
+        if months:yield 'annual',year,7,'temperature'
+
+
+def cached_month_means(payload,year,month):
+    """Annual charts reuse already computed native monthly means exactly."""
+    path=worker_cache_path({**payload,'operation':'monthly','year':year,'month':month,'metric':'temperature'})
+    try:
+        saved=json.loads(path.read_text(encoding='utf-8'));data=saved['data']
+        if (saved['expires']<=time.time() or data.get('source_mode')!='live' or data.get('datasets')!=PRODUCTS
+            or data.get('year')!=year or data.get('month')!=month):return {}
+        result={}
+        for metric in PRODUCTS:
+            if metric not in data.get('statistics',{}):continue
+            value=data['statistics'][metric].get('mean')
+            if value is None or (isinstance(value,(int,float)) and math.isfinite(value)):result[metric]=value
+        return result
+    except (OSError,KeyError,ValueError,TypeError):return {}
+
+
 def calculate(payload, download_map, run_chunk=None, progress=None):
     import ee
     year, month, operation = payload['year'], payload.get('month', 7), payload['operation']
@@ -205,7 +232,10 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
               'ndvi_time_basis': 'MOD13A3_monthly_product_weighted_temporal_average',
               'scope': 'national' if operation != 'map' else payload.get('code','100000')}
     if operation == 'annual':
-        raw = {}
+        raw = {};known={}
+        def value_for(year,month,metric):
+            key=f'{year}-{month}-{metric}'
+            return known[key] if key in known else native_mean(raw.get(key),metric)
         # Bound each GEE computation to at most four national reductions.
         # A single 48-reduction graph can exceed the interactive aggregation quota.
         for m in range(1,13):
@@ -213,7 +243,11 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
             for comparison_year in (year-1, year):
                 if not full_month(comparison_year,m):
                     continue
+                monthly=cached_month_means(payload,comparison_year,m)
                 for metric in PRODUCTS:
+                    if metric in monthly:
+                        known[f'{comparison_year}-{m}-{metric}']=monthly[metric]
+                        continue
                     image, _, projection = period_image(comparison_year,m,metric,area)
                     graphs[f'{comparison_year}-{m}-{metric}'] = province_statistics(image,projection,metric,payload['boundary'],False)
             if graphs:
@@ -238,8 +272,8 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
                 for completed in range(1,13):
                     row={'month':completed}
                     for metric in PRODUCTS:
-                        value=native_mean(raw.get(f'{year}-{completed}-{metric}'),metric)
-                        previous=native_mean(raw.get(f'{year-1}-{completed}-{metric}'),metric)
+                        value=value_for(year,completed,metric)
+                        previous=value_for(year-1,completed,metric)
                         row[metric]=value
                         row[metric+'_yoy']=yoy(value,previous,metric)
                     rows.append(row)
@@ -248,8 +282,8 @@ def calculate(payload, download_map, run_chunk=None, progress=None):
         for m in range(1,13):
             row = {'month':m}
             for metric in PRODUCTS:
-                value = native_mean(raw.get(f'{year}-{m}-{metric}'),metric)
-                previous = native_mean(raw.get(f'{year-1}-{m}-{metric}'),metric)
+                value = value_for(year,m,metric)
+                previous = value_for(year-1,m,metric)
                 row[metric] = value
                 row[metric+'_yoy'] = yoy(value,previous,metric)
             result['months'].append(row)
@@ -332,7 +366,10 @@ def cached_calculate(payload,download_map,run_chunk=None,progress=None):
             record=json.loads(path.read_text(encoding='utf-8'))
             if record['expires']>time.time():return record['data']
         except (OSError,ValueError,KeyError):pass
+    began=time.monotonic()
     result=calculate(payload,download_map,run_chunk,progress)
+    result['gee_generated_at']=datetime.now(ZoneInfo('Asia/Shanghai')).isoformat()
+    result['gee_calculation_seconds']=round(time.monotonic()-began,3)
     if result.get('status')!='unavailable':
         temporary=path.with_suffix('.'+os.urandom(5).hex()+'.tmp')
         temporary.write_text(json.dumps({'expires':time.time()+cache_seconds(payload),'data':result},allow_nan=False),encoding='utf-8')
@@ -357,7 +394,7 @@ def register_home_api(app, check_token, run_gee, download_map):
         module.metadata=metadata
     mark_metadata(temperature_explorer_api)
     mark_metadata(vegetation_explorer_api)
-    from fastapi import Depends, HTTPException
+    from fastapi import Depends, HTTPException, Header
     from pydantic import BaseModel, ConfigDict, Field
     from typing import Literal
     @app.get('/research2/home/capabilities',dependencies=[Depends(check_token)])
@@ -375,7 +412,7 @@ def register_home_api(app, check_token, run_gee, download_map):
     service=HomeJobs(run_gee,download_map)
     app.state.home_jobs=service
     @app.post('/research2/home/overview',dependencies=[Depends(check_token)])
-    def overview(query:OverviewQuery):
+    def overview(query:OverviewQuery,x_melon_priority:str=Header(default='foreground')):
         boundary = query.boundary
         if boundary is None and query.code=='100000':
             boundary=service.national(query.operation,query.year,query.month,query.metric)['boundary']
@@ -389,7 +426,7 @@ def register_home_api(app, check_token, run_gee, download_map):
                 saved=json.loads(path.read_text(encoding='utf-8'))
                 if saved['expires']>time.time():return saved['data']
             except (OSError,ValueError,KeyError):pass
-        return service.get(payload)
+        return service.get(payload,priority=30 if x_melon_priority=='background' else None)
     @app.get('/research2/home/snapshot')
     def snapshot(operation:str='monthly',year:int=2025,month:int=7,metric:str='temperature'):
         # Only already-precomputed public NATIONAL observations; never starts GEE work.

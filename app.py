@@ -37,6 +37,7 @@ app = FastAPI(title="GEE temperature worker", docs_url=None, redoc_url=None,
 logger = logging.getLogger("uvicorn.error")
 from home_jobs import GeeGate, gee_priority, register_query_jobs
 gee_lock = GeeGate()
+gee_initialize_lock = threading.Lock()
 gee_ready = False
 gee_connection = "not_started"
 map_check = {"status": "not_started"}
@@ -106,13 +107,14 @@ def safe_error_message(error):
 
 
 def run_gee(operation):
-    """一次执行一个 GEE 计算；前台查询优先，后台统计在请求间让出。"""
+    """最多两个 GEE 计算；前台查询优先，后台只占一个槽位。"""
     if not gee_lock.acquire(timeout=600):
         raise HTTPException(503, detail="GEE queue is busy; the request can be retried.",
                             headers={"Retry-After": "2"})
     stage = "initialize_gee"
     try:
-        initialize_gee()
+        with gee_initialize_lock:
+            initialize_gee()
         stage = "gee_query"
         return operation()
     except HTTPException:
