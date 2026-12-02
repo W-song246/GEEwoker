@@ -234,8 +234,13 @@ class HomeJobs:
                     self.phase='gee_request'
                     result=operation();self.chunks+=1;self.phase='between_requests'
                     return result
+                # Other GEE waiters also evaluate this callback. Bind this job's
+                # identity here; consulting thread-local state inside the callback
+                # would read the evaluating waiter's identity instead.
+                job_key=getattr(self.local,'key','')
+                default_priority=getattr(self.local,'priority',10)
                 def live_priority():
-                    with self.lock:return self.entries.get(getattr(self.local,'key',''),{}).get('priority',getattr(self.local,'priority',10))
+                    with self.lock:return self.entries.get(job_key,{}).get('priority',default_priority)
                 with gee_priority(live_priority):
                     return self.run_gee(execute)
             except Exception as error:
