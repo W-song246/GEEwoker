@@ -6,7 +6,7 @@ All arbitrary computations remain behind the original authentication dependency.
 import itertools,json,logging,os,queue,threading,time,hashlib,copy
 from contextlib import contextmanager
 from pathlib import Path
-from homepage_gee import SCHEMA,PRODUCTS,cached_calculate,worker_cache_path,full_month,national_history_plan
+from homepage_gee import SCHEMA,PRODUCTS,cached_calculate,worker_cache_path,full_month,national_history_plan,BOUNDARY_REVISION,query_overview_statistics
 
 _priority=threading.local()
 
@@ -39,7 +39,7 @@ class GeeGate:
                 # Background work can use only one slot, leaving the other for
                 # interactive queries. At most two Google requests execute.
                 while (len(self.owners)>=self.capacity or token!=min(self.waiting,key=rank)
-                       or (rank(token)[0]>0 and any(p>0 for p in self.owners.values()))):
+                       or (rank(token)[0]>=10 and any(p>=10 for p in self.owners.values()))):
                     remaining=deadline-time.monotonic()
                     if not blocking or remaining<=0:return False
                     self.condition.wait(min(remaining,.2 if callable(token[0]) else 30))
@@ -58,7 +58,7 @@ class QueryJobs:
     def __init__(self,run_gee,download_map,compute=None):
         self.run_gee,self.download_map=run_gee,download_map
         self.compute=compute or self.calculate
-        self.lock=threading.RLock();self.entries={};self.queue=queue.Queue(64)
+        self.lock=threading.RLock();self.entries={};self.queue=queue.Queue(64);self.supplement_queue=queue.Queue(64)
         self.thread=None;self.active=set();self.stop=threading.Event()
         self.root=Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))
         self.root.mkdir(parents=True,exist_ok=True)
@@ -66,11 +66,14 @@ class QueryJobs:
         # Reuse the exact existing temperature / 250 m vegetation / paired-grid
         # statistics and palette metadata. No resampling or substitute values.
         from temperature_explorer_api import cached
-        return cached(query,operation,self.run_gee,self.download_map)
+        result=self.run_gee(lambda:query_overview_statistics(query)) if operation=='overview' else cached(query,operation,self.run_gee,self.download_map)
+        result['boundary_revision']=BOUNDARY_REVISION
+        result['boundary_code']=str(result.get('feature',{}).get('properties',{}).get('adcode',''))
+        return result
     @staticmethod
     def identity(operation,query):
         raw=query.model_dump(mode='json') if hasattr(query,'model_dump') else query
-        return hashlib.sha256(json.dumps(['explorer-jobs-v1','approved-reference-20261130',operation,raw],sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(json.dumps(['explorer-jobs-v2',BOUNDARY_REVISION,'approved-reference-20261130',operation,raw],sort_keys=True).encode()).hexdigest()
     def read(self,key):
         try:
             saved=json.loads((self.root/(key+'.json')).read_text(encoding='utf-8'))
@@ -89,17 +92,20 @@ class QueryJobs:
         with self.lock:
             entry=self.status(key)
             if entry and (entry['status']!='failed' or entry.get('retry_at',0)>time.time()):return entry
-            if self.queue.full():return {'status':'busy','retry_after':2}
+            if self.queue.qsize()+self.supplement_queue.qsize()>=64:return {'status':'busy','retry_after':2}
             self.entries[key]={'status':'queued','job_id':key,'retry_after':.6}
-            self.queue.put_nowait((key,operation,query))
+            work_queue=self.supplement_queue if operation in ('relationship','overview') else self.queue
+            work_queue.put_nowait((key,operation,query))
             if not self.thread or not self.thread.is_alive():
-                threads=[threading.Thread(target=self.work,name='interactive-gee-jobs-'+str(i),daemon=True) for i in range(2)]
+                threads=[threading.Thread(target=self.work,args=(self.queue,),name='interactive-gee-jobs-'+str(i),daemon=True) for i in range(2)]
+                threads.append(threading.Thread(target=self.work,args=(self.supplement_queue,),name='supplement-gee-jobs',daemon=True))
                 self.thread=threads[0]
                 for thread in threads:thread.start()
             return self.entries[key].copy()
-    def work(self):
+    def work(self,work_queue=None):
+        work_queue=work_queue or self.queue
         while not self.stop.is_set():
-            try:key,operation,query=self.queue.get(timeout=.5)
+            try:key,operation,query=work_queue.get(timeout=.5)
             except queue.Empty:continue
             with self.lock:self.active.add(key)
             began=time.monotonic()
@@ -107,7 +113,7 @@ class QueryJobs:
                 with self.lock:self.entries[key]={'status':'running','job_id':key,'retry_after':.6}
                 for attempt in range(3):
                     try:
-                        with gee_priority(10 if operation=='relationship' else 0):result=self.compute(operation,query)
+                        with gee_priority(10 if operation in ('relationship','overview') else 0):result=self.compute(operation,query)
                         break
                     except Exception as error:
                         detail=getattr(error,'detail',{})
@@ -137,14 +143,14 @@ class QueryJobs:
                 logging.getLogger('uvicorn.error').warning('GEE interactive %s failed: %s',operation,type(error).__name__)
             finally:
                 with self.lock:self.active.discard(key)
-                self.queue.task_done()
+                work_queue.task_done()
                 with self.lock:
                     if len(self.entries)>256:
                         for old in list(self.entries):
                             if len(self.entries)<=192:break
                             if self.entries[old]['status'] in ('ready','failed'):self.entries.pop(old)
     def health(self):
-        with self.lock:return {'revision':2,'active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize(),'persistent':True}
+        with self.lock:return {'revision':3,'active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):
@@ -154,7 +160,7 @@ def register_query_jobs(app,check_token,run_gee,download_map):
     service=QueryJobs(run_gee,download_map);app.state.query_jobs=service
     @app.post('/research2/explorer/jobs/{operation}',dependencies=[Depends(check_token)])
     def submit(operation:str,body:dict):
-        models={'region':ExplorerQuery,'point':PointQuery,'history':ExplorerQuery,'relationship':RelationshipQuery}
+        models={'overview':ExplorerQuery,'region':ExplorerQuery,'point':PointQuery,'history':ExplorerQuery,'relationship':RelationshipQuery}
         if operation not in models:raise HTTPException(404,'Unknown operation')
         try:query=models[operation].model_validate(body)
         except ValidationError:raise HTTPException(422,'Invalid query parameters') from None
@@ -172,7 +178,9 @@ def register_query_jobs(app,check_token,run_gee,download_map):
 class HomeJobs:
     def __init__(self,run_gee,download_map):
         self.run_gee,self.download_map=run_gee,download_map
-        self.lock=threading.RLock();self.entries={};self.queue=queue.PriorityQueue()
+        self.lock=threading.RLock();self.entries={}
+        self.queues={name:queue.PriorityQueue() for name in ('interactive','annual','background')}
+        self.queue=self.queues['interactive']
         self.counter=itertools.count();self.stop=threading.Event();self.thread=None
         self.threads=[];self.running=set();self.local=threading.local();self.active_jobs={}
         self.history={'running':False,'ready_jobs':0,'total_jobs':0,'active':None}
@@ -212,13 +220,13 @@ class HomeJobs:
             if previous and (previous['status'] in ('loading','partial') or previous.get('retry_at',0)>time.time()):
                 if priority<previous.get('priority',priority):
                     previous['priority']=priority
-                    if key not in self.running:self.queue.put((priority,next(self.counter),key,payload))
+                    if key not in self.running:self.target_queue(payload,priority).put((priority,next(self.counter),key,payload))
                 return previous.copy()
-            if self.queue.qsize()>=64:return {'status':'busy','retry_after':3}
+            if sum(q.qsize() for q in self.queues.values())>=64:return {'status':'busy','retry_after':3}
             self.entries[key]={'status':'loading','retry_after':1,'schema':SCHEMA,'priority':priority}
-            self.queue.put((priority,next(self.counter),key,payload))
+            self.target_queue(payload,priority).put((priority,next(self.counter),key,payload))
             if not self.thread or not self.thread.is_alive():
-                self.threads=[threading.Thread(target=self.work,name='national-gee-cache-'+str(i),daemon=True) for i in range(2)]
+                self.threads=[threading.Thread(target=self.work,args=(q,),name='home-gee-'+name,daemon=True) for name,q in self.queues.items()]
                 self.thread=self.threads[0]
                 for thread in self.threads:thread.start()
             return self.entries[key].copy()
@@ -248,14 +256,18 @@ class HomeJobs:
                 self.stop.wait(2)
         raise RuntimeError('GEE remained busy')
 
-    def work(self):
+    def target_queue(self,payload,priority):
+        return self.queues['background' if priority>=30 else 'annual' if payload['operation']=='annual' else 'interactive']
+
+    def work(self,work_queue=None):
+        work_queue=work_queue or self.queue
         while not self.stop.is_set():
-            try:priority,_,key,payload=self.queue.get(timeout=1)
+            try:priority,_,key,payload=work_queue.get(timeout=1)
             except queue.Empty:continue
             with self.lock:
                 entry=self.entries.get(key,{})
                 if key in self.running or entry.get('status') not in ('loading','partial') or entry.get('priority',priority)<priority:
-                    self.queue.task_done();continue
+                    work_queue.task_done();continue
                 self.running.add(key)
                 self.active_jobs[key]={'operation':payload['operation'],'year':payload['year'],'month':payload['month'],'metric':payload['metric'],'priority':priority,'started_at':time.time()}
             self.local.priority=priority
@@ -278,11 +290,11 @@ class HomeJobs:
                 with self.lock:self.entries[key]={'status':'unavailable','schema':SCHEMA,'retry_at':time.time()+30,'message':'真实 GEE 计算未完成，正在自动重试。','retryable':True,'error_type':detail.get('error_type',type(error).__name__) if isinstance(detail,dict) else type(error).__name__,'reason':reason[:350]}
             finally:
                 with self.lock:self.running.discard(key);self.active_jobs.pop(key,None)
-                self.active=None;self.phase='idle';self.queue.task_done()
+                self.active=None;self.phase='idle';work_queue.task_done()
 
     def health(self):
-        return {'revision':5,'history_precompute':self.history.copy(),'active_jobs':list(self.active_jobs.values()),'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
-                'phase':self.phase,'completed_requests':self.chunks,'queued':self.queue.qsize(),
+        return {'revision':6,'history_precompute':self.history.copy(),'active_jobs':list(self.active_jobs.values()),'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
+                'phase':self.phase,'completed_requests':self.chunks,'queued':sum(q.qsize() for q in self.queues.values()),'lanes':{n:q.qsize() for n,q in self.queues.items()},
                 'thread_alive':bool(self.thread and self.thread.is_alive())}
 
     def start_default(self):
