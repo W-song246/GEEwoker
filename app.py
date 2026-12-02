@@ -138,7 +138,7 @@ def health():
     return {"status": "ok", "service": "gee-worker", "api_version": 14,
             "capabilities": ["center-temperature-30km-v1", "center-history-30km-v1",
                                "city-boundary-temperature-v1", "temperature-explorer-v1", "vegetation-ndvi-v1", "temperature-vegetation-relationship-v1"],
-            "home_api": "melon-home-v1-eco28-paired-night", "query_jobs":app.state.query_jobs.health(), "gee_queue":gee_lock.health(), "home_state":app.state.home_jobs.health(), "gee_initialized": gee_ready, "gee_connection": gee_connection,
+            "home_api": "melon-home-v1-eco29-road-relay", "query_jobs":app.state.query_jobs.health(), "gee_queue":gee_lock.health(), "home_state":app.state.home_jobs.health(), "gee_initialized": gee_ready, "gee_connection": gee_connection,
             "map_check": map_check, "history_check": history_check, "vegetation_check": vegetation_check}
 
 
@@ -657,3 +657,6 @@ register_query_jobs(app, check_token, run_gee, download_map)
 from homepage_gee import register_home_api
 register_home_api(app, check_token, run_gee, download_map)
 
+
+from home_jobs import register_street_tiles
+register_street_tiles(app, check_token)

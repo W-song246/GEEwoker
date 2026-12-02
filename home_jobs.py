@@ -327,3 +327,42 @@ class HomeJobs:
                     break
                 if self.stop.wait(2):return
         with self.lock:self.history.update(running=False,active=None)
+
+
+def register_street_tiles(app, check_token):
+    """Authenticated fixed OSM relay; independent of all GEE computation lanes."""
+    import secrets
+    import requests
+    from fastapi import Depends, HTTPException, Request
+    from fastapi.responses import Response
+    root=Path(os.getenv('MELON_ROAD_CACHE_DIR','/tmp/melon-road-tiles'))
+    root.mkdir(parents=True,exist_ok=True)
+    slots=threading.BoundedSemaphore(6)
+    locks=[threading.Lock() for _ in range(64)]
+    png=b'\x89PNG\r\n\x1a\n'
+    @app.get('/research2/basemap/{z}/{x}/{y}.png',dependencies=[Depends(check_token)])
+    def street_tile(z:int,x:int,y:int,request:Request):
+        if not 0<=z<=19 or not 0<=x<2**z or not 0<=y<2**z:raise HTTPException(404,'Tile not found')
+        name=f'{z}-{x}-{y}.png';path=root/name
+        with locks[hash(name)%len(locks)]:
+            try:
+                raw=path.read_bytes() if path.is_file() else None
+                if raw and raw.startswith(png) and time.time()-path.stat().st_mtime<604800:
+                    return Response(raw,media_type='image/png',headers={'Cache-Control':'private, max-age=604800','X-Basemap-Cache':'hit'})
+            except OSError:raw=None
+            if not slots.acquire(timeout=3):raise HTTPException(503,'Road tiles busy')
+            try:
+                headers={'User-Agent':'MELON-EcoResearch/eco29 (+https://github.com/W-song246/GEEwoker)','Referer':'http://43.142.162.48:7862/'}
+                response=requests.get(f'https://tile.openstreetmap.org/{z}/{x}/{y}.png',headers=headers,timeout=(2,5))
+                response.raise_for_status();body=response.content
+                if not body.startswith(png) or len(body)>1048576:raise ValueError('Invalid road tile')
+                files=list(root.glob('*.png'))
+                if len(files)<1024 and sum(p.stat().st_size for p in files)+len(body)<=67108864:
+                    tmp=root/(name+'.'+secrets.token_hex(5)+'.tmp')
+                    try:tmp.write_bytes(body);os.replace(tmp,path)
+                    finally:tmp.unlink(missing_ok=True)
+                return Response(body,media_type='image/png',headers={'Cache-Control':'private, max-age=604800','X-Basemap-Route':'osm-relay'})
+            except (requests.RequestException,ValueError):
+                if raw and raw.startswith(png):return Response(raw,media_type='image/png',headers={'Cache-Control':'private, max-age=300','X-Basemap-Cache':'stale'})
+                raise HTTPException(502,'Road tile upstream unavailable') from None
+            finally:slots.release()
