@@ -175,15 +175,11 @@ def register_query_jobs(app,check_token,run_gee,download_map):
         if result is None:raise HTTPException(404,'Job is not cached; resubmit the same query')
         return result
 
-class HomeYield(Exception):
-    """Retry a partial background job after a newly selected map finishes."""
-
-
 class HomeJobs:
     def __init__(self,run_gee,download_map):
         self.run_gee,self.download_map=run_gee,download_map
         self.lock=threading.RLock();self.entries={}
-        self.queues={'interactive':queue.PriorityQueue()}
+        self.queues={name:queue.PriorityQueue() for name in ('interactive','maintenance')}
         self.queue=self.queues['interactive']
         self.counter=itertools.count();self.stop=threading.Event();self.thread=None
         self.threads=[];self.running=set();self.local=threading.local();self.active_jobs={}
@@ -241,10 +237,6 @@ class HomeJobs:
         for attempt in range(150):
             if self.stop.is_set():raise RuntimeError('Worker stopping')
             try:
-                key=getattr(self.local,'key','')
-                with self.lock:priority=self.entries.get(key,{}).get('priority',getattr(self.local,'priority',10))
-                with self.queue.mutex:queued_priority=self.queue.queue[0][0] if self.queue.queue else priority
-                if priority>=10 and queued_priority<priority:raise HomeYield()
                 self.phase='waiting_for_gee'
                 def execute():
                     self.phase='gee_request'
@@ -265,7 +257,9 @@ class HomeJobs:
         raise RuntimeError('GEE remained busy')
 
     def target_queue(self,payload,priority):
-        return self.queue
+        # Annual and historical jobs share ONE maintenance lane; selected maps
+        # retain their independent lane while GeeGate prioritizes interactive I/O.
+        return self.queues['maintenance' if priority>=10 else 'interactive']
 
     def work(self,work_queue=None):
         work_queue=work_queue or self.queue
@@ -290,11 +284,6 @@ class HomeJobs:
                 result.setdefault('status','ready');result['compute_seconds']=round(time.monotonic()-began,3)
                 with self.lock:self.entries[key]=result
                 logging.getLogger('uvicorn.error').info('National %s %s-%s %s ready in %.2fs',payload['operation'],payload['year'],payload['month'],payload['metric'],time.monotonic()-began)
-            except HomeYield:
-                # Annual month pieces are already persisted by cached_calculate.
-                # The selected map can therefore run before the next annual chunk.
-                with self.lock:priority=self.entries.get(key,{}).get('priority',priority)
-                self.queue.put((priority,next(self.counter),key,payload))
             except Exception as error:
                 # Do not leak request bodies, service-account details or authentication.
                 detail=getattr(error,'detail',{})
