@@ -10,6 +10,7 @@ import math
 import os
 import re
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -38,6 +39,8 @@ logger = logging.getLogger("uvicorn.error")
 from home_jobs import GeeGate, gee_priority, register_query_jobs
 gee_lock = GeeGate()
 gee_initialize_lock = threading.Lock()
+WORKER_STARTED_AT=time.monotonic()
+
 gee_ready = False
 gee_connection = "not_started"
 map_check = {"status": "not_started"}
@@ -134,11 +137,13 @@ def run_gee(operation):
 @app.get("/")
 @app.get("/health")
 def health():
+    import time
+    started=globals().setdefault('WORKER_STARTED_AT',time.monotonic())
     # status 只说明进程在运行；gee_connection 才表示实际的 GEE 检测结果。
     return {"status": "ok", "service": "gee-worker", "api_version": 14,
             "capabilities": ["center-temperature-30km-v1", "center-history-30km-v1",
                                "city-boundary-temperature-v1", "temperature-explorer-v1", "vegetation-ndvi-v1", "temperature-vegetation-relationship-v1"],
-            "home_api": "melon-home-v1-eco29-road-relay", "query_jobs":app.state.query_jobs.health(), "gee_queue":gee_lock.health(), "home_state":app.state.home_jobs.health(), "gee_initialized": gee_ready, "gee_connection": gee_connection,
+            "home_api": "melon-home-v1-eco34-bounded-runtime", "runtime":{"uptime_seconds":round(time.monotonic()-started,1),"threads":threading.active_count()}, "query_jobs":app.state.query_jobs.health(), "gee_queue":gee_lock.health(), "home_state":app.state.home_jobs.health(), "gee_initialized": gee_ready, "gee_connection": gee_connection,
             "map_check": map_check, "history_check": history_check, "vegetation_check": vegetation_check}
 
 

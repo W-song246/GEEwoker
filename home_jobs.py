@@ -175,11 +175,15 @@ def register_query_jobs(app,check_token,run_gee,download_map):
         if result is None:raise HTTPException(404,'Job is not cached; resubmit the same query')
         return result
 
+class HomeYield(Exception):
+    """Retry a partial background job after a newly selected map finishes."""
+
+
 class HomeJobs:
     def __init__(self,run_gee,download_map):
         self.run_gee,self.download_map=run_gee,download_map
         self.lock=threading.RLock();self.entries={}
-        self.queues={name:queue.PriorityQueue() for name in ('interactive','annual','background')}
+        self.queues={'interactive':queue.PriorityQueue()}
         self.queue=self.queues['interactive']
         self.counter=itertools.count();self.stop=threading.Event();self.thread=None
         self.threads=[];self.running=set();self.local=threading.local();self.active_jobs={}
@@ -237,6 +241,10 @@ class HomeJobs:
         for attempt in range(150):
             if self.stop.is_set():raise RuntimeError('Worker stopping')
             try:
+                key=getattr(self.local,'key','')
+                with self.lock:priority=self.entries.get(key,{}).get('priority',getattr(self.local,'priority',10))
+                with self.queue.mutex:queued_priority=self.queue.queue[0][0] if self.queue.queue else priority
+                if priority>=10 and queued_priority<priority:raise HomeYield()
                 self.phase='waiting_for_gee'
                 def execute():
                     self.phase='gee_request'
@@ -257,7 +265,7 @@ class HomeJobs:
         raise RuntimeError('GEE remained busy')
 
     def target_queue(self,payload,priority):
-        return self.queues['background' if priority>=30 else 'annual' if payload['operation']=='annual' else 'interactive']
+        return self.queue
 
     def work(self,work_queue=None):
         work_queue=work_queue or self.queue
@@ -282,6 +290,11 @@ class HomeJobs:
                 result.setdefault('status','ready');result['compute_seconds']=round(time.monotonic()-began,3)
                 with self.lock:self.entries[key]=result
                 logging.getLogger('uvicorn.error').info('National %s %s-%s %s ready in %.2fs',payload['operation'],payload['year'],payload['month'],payload['metric'],time.monotonic()-began)
+            except HomeYield:
+                # Annual month pieces are already persisted by cached_calculate.
+                # The selected map can therefore run before the next annual chunk.
+                with self.lock:priority=self.entries.get(key,{}).get('priority',priority)
+                self.queue.put((priority,next(self.counter),key,payload))
             except Exception as error:
                 # Do not leak request bodies, service-account details or authentication.
                 detail=getattr(error,'detail',{})
@@ -293,23 +306,23 @@ class HomeJobs:
                 self.active=None;self.phase='idle';work_queue.task_done()
 
     def health(self):
-        return {'revision':6,'history_precompute':self.history.copy(),'active_jobs':list(self.active_jobs.values()),'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
+        return {'revision':7,'history_precompute':self.history.copy(),'active_jobs':list(self.active_jobs.values()),'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
                 'phase':self.phase,'completed_requests':self.chunks,'queued':sum(q.qsize() for q in self.queues.values()),'lanes':{n:q.qsize() for n,q in self.queues.items()},
                 'thread_alive':bool(self.thread and self.thread.is_alive())}
 
     def start_default(self):
         if os.getenv('MELON_HOME_PRECOMPUTE','1')=='0' or not self.boundary_path.is_file():return
-        for operation,metric in [('map','temperature'),('map','ndvi'),('monthly','temperature'),('annual','temperature')]:
-            self.get(self.national(operation,2025,7,metric))
-        # A single preceding-year comparison is useful for immediate time switching;
-        # never load all 27 years at startup.
-        for metric in PRODUCTS:self.get(self.national('map',2024,7,metric),priority=30)
-        # Build the initially displayed year only, behind all interactive work.
-        # Other years remain on-demand; never fan out 27 years at page startup.
+        # Prepare visible defaults in one bounded lane before any yearly/history work.
+        for operation,metric in [('map','temperature'),('map','ndvi'),('monthly','temperature')]:
+            self.get(self.national(operation,2025,7,metric),priority=30)
         if os.getenv('MELON_HOME_WARM_HISTORY','1')!='0':
             threading.Thread(target=self.precompute_history,name='national-history-2015-2026',daemon=True).start()
 
     def precompute_history(self):
+        while not self.stop.is_set():
+            defaults=[self.snapshot(op,2025,7,metric) for op,metric in [('map','temperature'),('map','ndvi'),('monthly','temperature')]]
+            if all(d.get('status','ready')=='ready' for d in defaults):break
+            if self.stop.wait(10):return
         plan=list(national_history_plan())
         with self.lock:self.history.update(running=True,total_jobs=len(plan),start_year=2015,end_year=2026,missing_jobs=0)
         for operation,year,month,metric in plan:
