@@ -6,7 +6,7 @@ All arbitrary computations remain behind the original authentication dependency.
 import itertools,json,logging,os,queue,threading,time,hashlib,copy
 from contextlib import contextmanager
 from pathlib import Path
-from homepage_gee import SCHEMA,PRODUCTS,cached_calculate,worker_cache_path,full_month,national_history_plan,BOUNDARY_REVISION,query_overview_statistics
+from homepage_gee import SCHEMA,PRODUCTS,cached_calculate,worker_cache_path,full_month,national_history_plan,BOUNDARY_REVISION,query_overview_statistics,register_immutable_boundary35
 
 _priority=threading.local()
 
@@ -59,7 +59,7 @@ class QueryJobs:
         self.run_gee,self.download_map=run_gee,download_map
         self.compute=compute or self.calculate
         self.lock=threading.RLock();self.entries={};self.queue=queue.Queue(64);self.supplement_queue=queue.Queue(64)
-        self.thread=None;self.active=set();self.stop=threading.Event()
+        self.thread=None;self.active=set();self.stop=threading.Event();self.last_interactive=0
         self.root=Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))
         self.root.mkdir(parents=True,exist_ok=True)
     def calculate(self,operation,query):
@@ -93,6 +93,7 @@ class QueryJobs:
             entry=self.status(key)
             if entry and (entry['status']!='failed' or entry.get('retry_at',0)>time.time()):return entry
             if self.queue.qsize()+self.supplement_queue.qsize()>=64:return {'status':'busy','retry_after':2}
+            self.last_interactive=time.monotonic()
             self.entries[key]={'status':'queued','job_id':key,'retry_after':.6}
             work_queue=self.supplement_queue if operation in ('relationship','overview') else self.queue
             work_queue.put_nowait((key,operation,query))
@@ -113,7 +114,7 @@ class QueryJobs:
                 with self.lock:self.entries[key]={'status':'running','job_id':key,'retry_after':.6}
                 for attempt in range(3):
                     try:
-                        with gee_priority(10 if operation in ('relationship','overview') else 0):result=self.compute(operation,query)
+                        with gee_priority(3 if operation=='overview' else 10 if operation=='relationship' else 0):result=self.compute(operation,query)
                         break
                     except Exception as error:
                         detail=getattr(error,'detail',{})
@@ -138,7 +139,7 @@ class QueryJobs:
             except Exception as error:
                 # Never return raw exception text that might contain credentials.
                 detail=getattr(error,'detail',None)
-                message=detail if isinstance(detail,str) and getattr(error,'status_code',None)==422 else '真实 GEE 计算未完成，请稍后重试。'
+                message=detail if isinstance(detail,str) and getattr(error,'status_code',None)==422 else ('真实 GEE 计算未完成：'+str(detail.get('message',''))[:300] if isinstance(detail,dict) and detail.get('message') else '真实 GEE 计算未完成，请稍后重试。')
                 with self.lock:self.entries[key]={'status':'failed','job_id':key,'message':message,'error_type':type(error).__name__,'retry_at':time.time()+5}
                 logging.getLogger('uvicorn.error').warning('GEE interactive %s failed: %s',operation,type(error).__name__)
             finally:
@@ -149,6 +150,9 @@ class QueryJobs:
                         for old in list(self.entries):
                             if len(self.entries)<=192:break
                             if self.entries[old]['status'] in ('ready','failed'):self.entries.pop(old)
+    def is_busy(self):
+        with self.lock:return bool(self.active or self.queue.qsize() or self.supplement_queue.qsize() or time.monotonic()-self.last_interactive<10)
+
     def health(self):
         with self.lock:return {'revision':3,'active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
 
@@ -175,22 +179,36 @@ def register_query_jobs(app,check_token,run_gee,download_map):
         if result is None:raise HTTPException(404,'Job is not cached; resubmit the same query')
         return result
 
+class HomeYield35(Exception):pass
+
 class HomeJobs:
-    def __init__(self,run_gee,download_map):
+    def __init__(self,run_gee,download_map,foreground_busy=None):
         self.run_gee,self.download_map=run_gee,download_map
-        self.lock=threading.RLock();self.entries={}
+        self.lock=threading.RLock();self.entries={};self.foreground_busy=foreground_busy or (lambda:False);self.selection_counter=itertools.count(1);self.latest_selection={}
         self.queues={name:queue.PriorityQueue() for name in ('interactive','maintenance')}
         self.queue=self.queues['interactive']
         self.counter=itertools.count();self.stop=threading.Event();self.thread=None
         self.threads=[];self.running=set();self.local=threading.local();self.active_jobs={}
-        self.history={'running':False,'ready_jobs':0,'total_jobs':0,'active':None}
+        self.history={'running':False,'ready_jobs':0,'total_jobs':0,'active':None};self.ready_periods={};self._national_boundary=None
         self.active=None;self.started_at=None;self.phase='idle';self.chunks=0
         self.boundary_path=Path(__file__).resolve().parent/'home_national_boundaries.json'
 
     def national(self,operation,year,month,metric):
+        if self._national_boundary is None:self._national_boundary=register_immutable_boundary35(json.loads(self.boundary_path.read_text(encoding='utf-8')))
         return dict(operation=operation,year=year,month=7 if operation=='annual' else month,
                     metric='temperature' if operation!='map' else metric,code='100000',
-                    boundary=json.loads(self.boundary_path.read_text(encoding='utf-8')))
+                    boundary=self._national_boundary)
+
+    def remember_ready(self,payload,data):
+        if payload.get('code')!='100000' or payload.get('boundary') is not self._national_boundary or data.get('source_mode')!='live' or data.get('status','ready')!='ready':return
+        record={k:payload[k] for k in ('operation','year','month','metric')}
+        record['generated_at']=data.get('gee_generated_at')
+        identity='|'.join(str(record[k]) for k in ('operation','year','month','metric'))
+        with self.lock:self.ready_periods[identity]=record
+
+    def manifest(self):
+        with self.lock:periods=list(self.ready_periods.values())
+        return {'schema':SCHEMA,'periods':periods,'count':len(periods),'source_mode':'live','boundary_revision':BOUNDARY_REVISION}
 
     @staticmethod
     def read(payload):
@@ -209,13 +227,22 @@ class HomeJobs:
         return {'status':'not_precomputed','schema':SCHEMA,'message':'该年月尚未预计算。'}
 
     def get(self,payload,priority=None):
+        automatic=priority is None
         priority=priority if priority is not None else (20 if payload['operation']=='annual' else 5)
         if payload['operation']!='annual' and not full_month(payload['year'],payload['month']):
             return {'status':'unavailable','message':'该月份没有完整数据。'}
         saved=self.read(payload)
-        if saved:return saved
+        if saved:
+            self.remember_ready(payload,saved)
+            return saved
         key=str(worker_cache_path(payload))
         with self.lock:
+            if automatic and payload['operation']!='annual':
+                group=payload['operation'];selected=self.latest_selection.get(group)
+                if selected and selected[0]==key:priority=selected[1]
+                else:
+                    priority=(1 if group=='map' else 3)+1/next(self.selection_counter)
+                    self.latest_selection[group]=(key,priority)
             previous=self.entries.get(key)
             if previous and (previous['status'] in ('loading','partial') or previous.get('retry_at',0)>time.time()):
                 if priority<previous.get('priority',priority):
@@ -234,9 +261,19 @@ class HomeJobs:
     def slot(self,operation):
         # Yield the existing GEE lock between aggregation batches, allowing regional
         # queries to proceed while an annual overview is being built.
-        for attempt in range(150):
+        attempt=0
+        while attempt<150:
             if self.stop.is_set():raise RuntimeError('Worker stopping')
             try:
+                key=getattr(self.local,'key','')
+                with self.lock:priority=self.entries.get(key,{}).get('priority',getattr(self.local,'priority',10))
+                queue_for_job=self.target_queue({'operation':'annual'},priority)
+                with queue_for_job.mutex:next_priority=queue_for_job.queue[0][0] if queue_for_job.queue else priority
+                if next_priority<priority:raise HomeYield35()
+                if self.foreground_busy():
+                    self.phase='yielding_to_query'
+                    if self.stop.wait(.25):raise RuntimeError('Worker stopping')
+                    continue
                 self.phase='waiting_for_gee'
                 def execute():
                     self.phase='gee_request'
@@ -253,6 +290,7 @@ class HomeJobs:
                     return self.run_gee(execute)
             except Exception as error:
                 if getattr(error,'status_code',None)!=429:raise
+                attempt+=1
                 self.stop.wait(2)
         raise RuntimeError('GEE remained busy')
 
@@ -283,7 +321,11 @@ class HomeJobs:
                 result=cached_calculate(payload,self.download_map,self.slot,progress)
                 result.setdefault('status','ready');result['compute_seconds']=round(time.monotonic()-began,3)
                 with self.lock:self.entries[key]=result
+                self.remember_ready(payload,result)
                 logging.getLogger('uvicorn.error').info('National %s %s-%s %s ready in %.2fs',payload['operation'],payload['year'],payload['month'],payload['metric'],time.monotonic()-began)
+            except HomeYield35:
+                with self.lock:priority=self.entries.get(key,{}).get('priority',priority)
+                self.target_queue(payload,priority).put((priority,next(self.counter),key,payload))
             except Exception as error:
                 # Do not leak request bodies, service-account details or authentication.
                 detail=getattr(error,'detail',{})
@@ -295,7 +337,7 @@ class HomeJobs:
                 self.active=None;self.phase='idle';work_queue.task_done()
 
     def health(self):
-        return {'revision':7,'history_precompute':self.history.copy(),'active_jobs':list(self.active_jobs.values()),'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
+        return {'revision':8,'ready_periods':len(self.ready_periods),'history_precompute':self.history.copy(),'active_jobs':list(self.active_jobs.values()),'active':self.active,'elapsed_seconds':round(time.time()-self.started_at,1) if self.active else 0,
                 'phase':self.phase,'completed_requests':self.chunks,'queued':sum(q.qsize() for q in self.queues.values()),'lanes':{n:q.qsize() for n,q in self.queues.items()},
                 'thread_alive':bool(self.thread and self.thread.is_alive())}
 
@@ -340,6 +382,10 @@ def register_street_tiles(app, check_token):
     root=Path(os.getenv('MELON_ROAD_CACHE_DIR','/tmp/melon-road-tiles'))
     root.mkdir(parents=True,exist_ok=True)
     slots=threading.BoundedSemaphore(6)
+    road_local=threading.local()
+    def road_http():
+        if not hasattr(road_local,'http'):road_local.http=requests.Session()
+        return road_local.http
     locks=[threading.Lock() for _ in range(64)]
     png=b'\x89PNG\r\n\x1a\n'
     @app.get('/research2/basemap/{z}/{x}/{y}.png',dependencies=[Depends(check_token)])
@@ -355,7 +401,7 @@ def register_street_tiles(app, check_token):
             if not slots.acquire(timeout=3):raise HTTPException(503,'Road tiles busy')
             try:
                 headers={'User-Agent':'MELON-EcoResearch/eco29 (+https://github.com/W-song246/GEEwoker)','Referer':'http://43.142.162.48:7862/'}
-                response=requests.get(f'https://tile.openstreetmap.org/{z}/{x}/{y}.png',headers=headers,timeout=(2,5))
+                response=road_http().get(f'https://tile.openstreetmap.org/{z}/{x}/{y}.png',headers=headers,timeout=(2,5))
                 response.raise_for_status();body=response.content
                 if not body.startswith(png) or len(body)>1048576:raise ValueError('Invalid road tile')
                 files=list(root.glob('*.png'))
