@@ -143,7 +143,7 @@ def health():
     return {"status": "ok", "service": "gee-worker", "api_version": 14,
             "capabilities": ["center-temperature-30km-v1", "center-history-30km-v1",
                                "city-boundary-temperature-v1", "temperature-explorer-v1", "vegetation-ndvi-v1", "temperature-vegetation-relationship-v1"],
-            "home_api": "melon-home-v1-eco36-national-boundaries", "boundary_catalog":__import__("official_boundaries36").coverage(), "runtime":{"uptime_seconds":round(time.monotonic()-started,1),"threads":threading.active_count()}, "query_jobs":app.state.query_jobs.health(), "gee_queue":gee_lock.health(), "home_state":app.state.home_jobs.health(), "gee_initialized": gee_ready, "gee_connection": gee_connection,
+            "home_api": "melon-home-v1-eco37-ndvi-audit", "boundary_catalog":__import__("official_boundaries36").coverage(), "runtime":{"uptime_seconds":round(time.monotonic()-started,1),"threads":threading.active_count()}, "query_jobs":app.state.query_jobs.health(), "gee_queue":gee_lock.health(), "home_state":app.state.home_jobs.health(), "gee_initialized": gee_ready, "gee_connection": gee_connection,
             "map_check": map_check, "history_check": history_check, "vegetation_check": vegetation_check}
 
 
@@ -665,3 +665,7 @@ register_home_api(app, check_token, run_gee, download_map)
 
 from home_jobs import register_street_tiles
 register_street_tiles(app, check_token)
+
+from ndvi_audit37 import register_ndvi_audit
+register_ndvi_audit(app,run_gee,lambda:gee_connection,safe_error_message)
+
