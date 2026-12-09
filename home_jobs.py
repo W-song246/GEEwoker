@@ -66,9 +66,13 @@ class QueryJobs:
         # Reuse the exact existing temperature / 250 m vegetation / paired-grid
         # statistics and palette metadata. No resampling or substitute values.
         from temperature_explorer_api import cached
-        result=self.run_gee(lambda:query_overview_statistics(query)) if operation=='overview' else cached(query,operation,self.run_gee,self.download_map)
+        if operation=='observations':
+            from numeric_observations46 import observations
+            result=self.run_gee(lambda:observations(query))
+        else:
+            result=self.run_gee(lambda:query_overview_statistics(query)) if operation=='overview' else cached(query,operation,self.run_gee,self.download_map)
         result['boundary_revision']=BOUNDARY_REVISION
-        result['boundary_code']=str(result.get('feature',{}).get('properties',{}).get('adcode',''))
+        result['boundary_code']=str(result.get('boundary_code') or result.get('feature',{}).get('properties',{}).get('adcode',''))
         return result
     @staticmethod
     def identity(operation,query):
@@ -154,7 +158,7 @@ class QueryJobs:
         with self.lock:return bool(self.active or self.queue.qsize() or self.supplement_queue.qsize() or time.monotonic()-self.last_interactive<10)
 
     def health(self):
-        with self.lock:return {'revision':3,'active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
+        with self.lock:return {'revision':4,'observations_api':'native-daily-observations-v1','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):
@@ -164,11 +168,12 @@ def register_query_jobs(app,check_token,run_gee,download_map):
     service=QueryJobs(run_gee,download_map);app.state.query_jobs=service
     @app.post('/research2/explorer/jobs/{operation}',dependencies=[Depends(check_token)])
     def submit(operation:str,body:dict):
-        models={'overview':ExplorerQuery,'region':ExplorerQuery,'point':PointQuery,'history':ExplorerQuery,'relationship':RelationshipQuery}
+        models={'overview':ExplorerQuery,'region':ExplorerQuery,'observations':ExplorerQuery,'point':PointQuery,'history':ExplorerQuery,'relationship':RelationshipQuery}
         if operation not in models:raise HTTPException(404,'Unknown operation')
         try:query=models[operation].model_validate(body)
         except ValidationError:raise HTTPException(422,'Invalid query parameters') from None
         city.validate_period(query)
+        if operation=='observations' and query.metric!='temperature':raise HTTPException(422,'逐日预测取数接口仅支持白天地表温度。')
         if operation=='relationship' and (query.longitude is None)!=(query.latitude is None):raise HTTPException(422,'经纬度需要同时提供。')
         return service.submit(operation,query)
     @app.get('/research2/explorer/jobs/{key}',dependencies=[Depends(check_token)])
@@ -414,3 +419,4 @@ def register_street_tiles(app, check_token):
                 if raw and raw.startswith(png):return Response(raw,media_type='image/png',headers={'Cache-Control':'private, max-age=300','X-Basemap-Cache':'stale'})
                 raise HTTPException(502,'Road tile upstream unavailable') from None
             finally:slots.release()
+
