@@ -96,7 +96,7 @@ def _heat_geometry49(query,feature):
         raw=ee.Dictionary({'urban':core,'rural':rural,'urban_area_m2':target,'rural_area_m2':rural.area(30),'maximum_rural_area_m2':rural_geometry.area(30),'radius_m':high,'urban_elevation_m':core_elevation,'rural_elevation_m':elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=rural,crs=proj,maxPixels=2e7).get('elevation'),'overlap_m2':core.intersection(rural,30).area(30)}).getInfo()
         if raw['urban_area_m2']<4e6:raise HTTPException(422,'城市中心区面积不足4平方公里，当前1公里温度产品不适合计算该范围的城郊温差。')
         ratio=raw['rural_area_m2']/raw['urban_area_m2']
-        if abs(ratio-1)>.02 or raw['overlap_m2']>max(100,raw['urban_area_m2']*.0001):raise HTTPException(422,'50公里内没有足够的同海拔平缓郊区构成等面积参考区，请更换研究范围。')
+        if abs(ratio-1)>.02 or raw['overlap_m2']>max(100,raw['urban_area_m2']*.0001):raise HTTPException(422,'城郊划分校验未通过：面积比 '+str(round(ratio,5))+'，交叠 '+str(round(raw['overlap_m2']))+'平方米；50公里内可用乡村 '+str(round(raw['maximum_rural_area_m2']/1e6,2))+'平方公里。')
         if len(json.dumps(raw))>2_000_000:raise HTTPException(422,'城郊边界过于复杂，当前计算未通过边界大小检查。')
         saved={**raw,'revision':HEAT_REVISION49,'epoch':epoch,'boundary_code':code,'area_ratio':ratio,'geometry_key':key}
         path.parent.mkdir(parents=True,exist_ok=True);temporary=path.with_suffix('.tmp');temporary.write_text(json.dumps(saved,allow_nan=False),encoding='utf-8');os.replace(temporary,path)
