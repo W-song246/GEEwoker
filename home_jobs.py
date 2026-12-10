@@ -382,6 +382,7 @@ class HomeJobs:
 
 
 def register_street_tiles(app, check_token):
+    register_place_search49(app,check_token)
     """Authenticated fixed OSM relay; independent of all GEE computation lanes."""
     import secrets
     import requests
@@ -423,3 +424,29 @@ def register_street_tiles(app, check_token):
                 raise HTTPException(502,'Road tile upstream unavailable') from None
             finally:slots.release()
 
+
+def register_place_search49(app,check_token):
+    """Authenticated Photon relay, independent of the GEE queue."""
+    import requests
+    from fastapi import Depends,HTTPException,Query
+    from pathlib import Path
+    root=Path('/tmp/melon-photon49');root.mkdir(parents=True,exist_ok=True)
+    lock=threading.Lock();last=[0.]
+    @app.get('/research2/places/search',dependencies=[Depends(check_token)])
+    def place(q:str=Query(min_length=2,max_length=90),lat:float=Query(ge=-85,le=85),lon:float=Query(ge=-180,le=180)):
+        key=hashlib.sha256(json.dumps([q,round(lat,2),round(lon,2)],ensure_ascii=False).encode()).hexdigest();path=root/(key+'.json')
+        with lock:
+            try:
+                saved=json.loads(path.read_text())
+                if saved['expires']>time.time():return saved['data']
+            except (OSError,ValueError,KeyError):pass
+            if time.monotonic()-last[0]<1:raise HTTPException(429,'地点搜索较频繁，请稍后再试。')
+            last[0]=time.monotonic()
+            try:
+                r=requests.get(os.getenv('MELON_PHOTON_URL','https://photon.komoot.io/api/'),params={'q':q,'lat':lat,'lon':lon,'limit':8},headers={'User-Agent':'MELON-EcoResearch (+https://github.com/W-song246/GEEwoker)'},timeout=(3,8));r.raise_for_status()
+                if len(r.content)>512000:raise ValueError('Place response too large')
+                data=r.json()
+                if not isinstance(data,dict) or not isinstance(data.get('features'),list):raise ValueError('Invalid Photon response')
+                data={'features':data['features'][:8]}
+                tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps({'expires':time.time()+604800,'data':data},ensure_ascii=False),encoding='utf-8');os.replace(tmp,path);return data
+            except (requests.RequestException,ValueError):raise HTTPException(502,'地点搜索线路暂不可用。') from None
