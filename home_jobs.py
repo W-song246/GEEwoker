@@ -66,7 +66,10 @@ class QueryJobs:
         # Reuse the exact existing temperature / 250 m vegetation / paired-grid
         # statistics and palette metadata. No resampling or substitute values.
         from temperature_explorer_api import cached
-        if operation=='observations':
+        if operation=='heat_island':
+            from numeric_observations46 import heat_island49
+            result=self.run_gee(lambda:heat_island49(query,self.download_map))
+        elif operation=='observations':
             from numeric_observations46 import observations
             result=self.run_gee(lambda:observations(query))
         else:
@@ -99,7 +102,7 @@ class QueryJobs:
             if self.queue.qsize()+self.supplement_queue.qsize()>=64:return {'status':'busy','retry_after':2}
             self.last_interactive=time.monotonic()
             self.entries[key]={'status':'queued','job_id':key,'retry_after':.6}
-            work_queue=self.supplement_queue if operation in ('relationship','overview') else self.queue
+            work_queue=self.supplement_queue if operation in ('relationship','overview','heat_island') else self.queue
             work_queue.put_nowait((key,operation,query))
             if not self.thread or not self.thread.is_alive():
                 threads=[threading.Thread(target=self.work,args=(self.queue,),name='interactive-gee-jobs-'+str(i),daemon=True) for i in range(2)]
@@ -118,7 +121,7 @@ class QueryJobs:
                 with self.lock:self.entries[key]={'status':'running','job_id':key,'retry_after':.6}
                 for attempt in range(3):
                     try:
-                        with gee_priority(3 if operation=='overview' else 10 if operation=='relationship' else 0):result=self.compute(operation,query)
+                        with gee_priority(3 if operation=='overview' else 10 if operation in ('relationship','heat_island') else 0):result=self.compute(operation,query)
                         break
                     except Exception as error:
                         detail=getattr(error,'detail',{})
@@ -158,7 +161,7 @@ class QueryJobs:
         with self.lock:return bool(self.active or self.queue.qsize() or self.supplement_queue.qsize() or time.monotonic()-self.last_interactive<10)
 
     def health(self):
-        with self.lock:return {'revision':4,'observations_api':'native-daily-observations-v1','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
+        with self.lock:return {'revision':4,'observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v1','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):
@@ -168,12 +171,12 @@ def register_query_jobs(app,check_token,run_gee,download_map):
     service=QueryJobs(run_gee,download_map);app.state.query_jobs=service
     @app.post('/research2/explorer/jobs/{operation}',dependencies=[Depends(check_token)])
     def submit(operation:str,body:dict):
-        models={'overview':ExplorerQuery,'region':ExplorerQuery,'observations':ExplorerQuery,'point':PointQuery,'history':ExplorerQuery,'relationship':RelationshipQuery}
+        models={'overview':ExplorerQuery,'region':ExplorerQuery,'observations':ExplorerQuery,'heat_island':ExplorerQuery,'point':PointQuery,'history':ExplorerQuery,'relationship':RelationshipQuery}
         if operation not in models:raise HTTPException(404,'Unknown operation')
         try:query=models[operation].model_validate(body)
         except ValidationError:raise HTTPException(422,'Invalid query parameters') from None
         city.validate_period(query)
-        if operation=='observations' and query.metric!='temperature':raise HTTPException(422,'逐日预测取数接口仅支持白天地表温度。')
+        if operation in ('observations','heat_island') and query.metric!='temperature':raise HTTPException(422,'逐日预测取数接口仅支持白天地表温度。')
         if operation=='relationship' and (query.longitude is None)!=(query.latitude is None):raise HTTPException(422,'经纬度需要同时提供。')
         return service.submit(operation,query)
     @app.get('/research2/explorer/jobs/{key}',dependencies=[Depends(check_token)])
