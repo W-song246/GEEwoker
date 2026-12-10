@@ -54,7 +54,7 @@ import copy,math,os,threading,time
 from pathlib import Path
 from datetime import timedelta
 
-HEAT_REVISION49='ghsl-centre-rural-equal-area-terrain-native-v2'
+HEAT_REVISION49='ghsl-centre-rural-equal-area-terrain-native-v3'
 HEAT_SMOD49='JRC/GHSL/P2023A/GHS_SMOD_V2-0'
 _heat_geometries49={};_heat_geometry_lock49=threading.RLock()
 
@@ -91,15 +91,15 @@ def _heat_geometry49(query,feature):
         slope=ee.Terrain.slope(dem).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(proj)
         core_elevation=ee.Number(elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=core,crs=proj,maxPixels=2e7).get('elevation'))
         eligible=smod.gte(11).And(smod.lte(13)).And(elevation.subtract(core_elevation).abs().lte(100)).And(slope.lte(5))
-        rural_geometry=vectors(eligible,core.buffer(50000,1,local)).map(lambda f:f.setGeometry(f.geometry().transform(local,1))).geometry(1).difference(core,1,local)
+        rural_geometry=vectors(eligible,core.buffer(50000,ee.ErrorMargin(1,'projected'),local)).map(lambda f:f.setGeometry(f.geometry().transform(local,1))).geometry(1).difference(core,1,local)
         # Each iteration reuses vector geometry. No raster coarsening or bestEffort.
         low=ee.Number(0);high=ee.Number(50000)
         for _ in range(15):
             middle=low.add(high).divide(2)
-            a=core.buffer(middle,1,local).difference(core,1,local).intersection(rural_geometry,1,local).area(1,local)
+            a=core.buffer(middle,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).intersection(rural_geometry,1,local).area(1,local)
             reaches=a.gte(target)
             high=ee.Number(ee.Algorithms.If(reaches,middle,high));low=ee.Number(ee.Algorithms.If(reaches,low,middle))
-        rural=core.buffer(high,1,local).difference(core,1,local).intersection(rural_geometry,1,local)
+        rural=core.buffer(high,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).intersection(rural_geometry,1,local)
         raw=ee.Dictionary({'urban':core.transform('EPSG:4326',1),'rural':rural.transform('EPSG:4326',1),'urban_area_m2':target,'rural_area_m2':rural.area(1,local),'maximum_rural_area_m2':rural_geometry.area(1,local),'radius_m':high,'urban_elevation_m':core_elevation,'rural_elevation_m':elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=rural,crs=proj,maxPixels=2e7).get('elevation'),'overlap_m2':core.intersection(rural,1,local).area(1,local)}).getInfo()
         if raw['urban_area_m2']<4e6:raise HTTPException(422,'城市中心区面积不足4平方公里，当前1公里温度产品不适合计算该范围的城郊温差。')
         ratio=raw['rural_area_m2']/raw['urban_area_m2']
