@@ -80,7 +80,7 @@ class QueryJobs:
     @staticmethod
     def identity(operation,query):
         raw=query.model_dump(mode='json') if hasattr(query,'model_dump') else query
-        return hashlib.sha256(json.dumps(['explorer-jobs-v2',BOUNDARY_REVISION,'approved-reference-20261130',operation,raw]+(['overview-night-v3-district'] if operation=='overview' else []),sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(json.dumps(['explorer-jobs-v2',BOUNDARY_REVISION,'approved-reference-20261130',operation,raw]+(['heat49-planar-v2'] if operation=='heat_island' else [])+(['overview-night-v3-district'] if operation=='overview' else []),sort_keys=True).encode()).hexdigest()
     def read(self,key):
         try:
             saved=json.loads((self.root/(key+'.json')).read_text(encoding='utf-8'))
@@ -161,7 +161,7 @@ class QueryJobs:
         with self.lock:return bool(self.active or self.queue.qsize() or self.supplement_queue.qsize() or time.monotonic()-self.last_interactive<10)
 
     def health(self):
-        with self.lock:return {'revision':4,'observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v1','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
+        with self.lock:return {'revision':4,'observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v2','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):
