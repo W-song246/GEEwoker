@@ -145,7 +145,7 @@ import copy,hashlib,json,math,os,time
 from pathlib import Path
 from datetime import timedelta
 
-FAST_HEAT50='native-two-zone-two-band-v2'
+FAST_HEAT50='native-two-zone-two-band-v3'
 RING_HEAT50=HEAT_REVISION49+'|equal-area-ring-v1'
 
 def _heat_geometry50(query,feature):
@@ -239,7 +239,10 @@ def heat50_statistics(query):
     def attach(image):
         return image.set('stats50',ee.Dictionary({'date':image.date().format('YYYY-MM-dd'),'zones':dictionaries(reduce_zones(image,reducer))}))
     collection=_heat_collection50(query,extent)
-    raw=ee.Dictionary({'totals':dictionaries(reduce_zones(ee.Image.constant(1).rename('support'),ee.Reducer.count())),
+    # Use the identical combined reducer for support and observations. A count-
+    # only reducer rasterizes fragmented polygon edges differently from a
+    # reducer shared with weighted means, and is not the same denominator.
+    raw=ee.Dictionary({'totals':dictionaries(reduce_zones(ee.Image.constant(1).rename('support'),reducer)),
                        'rows':collection.map(attach).aggregate_array('stats50')}).getInfo()
     totals={r['role']:int(r.get('count',r.get('support_count',0)) or 0) for r in raw['totals']}
     for row in raw['rows']:
