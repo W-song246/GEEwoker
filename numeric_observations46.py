@@ -269,17 +269,17 @@ def heat50_image(query,download_map):
     try:d=json.loads(_heat_stats_path50(query).read_text(encoding='utf-8'))
     except (OSError,ValueError):d=heat50_statistics(query)
     geo=d['reference'];urban=ee.Geometry(geo['urban']);rural=ee.Geometry(geo['rural']);b=d['bounds'];extent=ee.Geometry.Rectangle([b[0][1],b[0][0],b[1][1],b[1][0]],geodesic=False)
-    valid=[r for r in d['daily'] if r['paired_valid']]
+    part=getattr(query,'thermal_period','day');valid=[r for r in d['night_daily' if part=='night' else 'daily'] if r['paired_valid']]
     png=None;stats={}
     if valid:
         means=ee.Dictionary({r['date']:r['rural_c'] for r in valid});dates=[r['date'] for r in valid]
         collection=_heat_collection50(query,extent).map(lambda im:im.set('heat_date50',im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('heat_date50',dates))
-        image=collection.map(lambda im:im.select('day').subtract(ee.Number(means.get(im.date().format('YYYY-MM-dd')))).rename('LST_C').toFloat()).mean()
+        image=collection.map(lambda im:im.select(part).subtract(ee.Number(means.get(im.date().format('YYYY-MM-dd')))).rename('LST_C').toFloat()).mean()
         projection=ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection();image=image.setDefaultProjection(projection)
         image=image.clipToCollection(ee.FeatureCollection([ee.Feature(urban),ee.Feature(rural)]));png=download_map(image,extent,palette=['2455a4','55b8dc','f7f7e9','ffb256','c32d35'],minimum=-8,maximum=8,white_background=False)
         count=temperature.native_reduce(image,urban,projection).getInfo();hot=temperature.native_reduce(image.updateMask(image.gt(0)),urban,projection).getInfo();n=count.get('LST_C_count') or 0
         stats={'valid_urban_pixels':n,'hot_urban_pixels':hot.get('LST_C_count') or 0,'hot_area_fraction':(hot.get('LST_C_count') or 0)/n if n else None,'threshold_c':0,'definition':'城区有效原生网格中，逐日郊区基准温差平均值大于0℃的面积占比'}
-    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision','bounds')},'operation':'heat50_image','source_mode':'live','status':'ready','map_png_base64':png,'map_statistics':stats,'map_scale':{'minimum':-8,'maximum':8,'unit':'°C'}}
+    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision','bounds')},'operation':'heat50_image','thermal_period':part,'source_mode':'live','status':'ready','map_png_base64':png,'map_statistics':stats,'map_scale':{'minimum':-8,'maximum':8,'unit':'°C'}}
 
 """QC-screened surface factors aggregated onto the unchanged MODIS LST grid."""
 def thermal_factors50(query):

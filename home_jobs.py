@@ -174,6 +174,7 @@ def register_query_jobs(app,check_token,run_gee,download_map):
     from typing import Literal
     class HeatQuery50(ExplorerQuery):
         reference:Literal['matched','ring']='matched'
+        thermal_period:Literal['day','night']='day'
     service=QueryJobs(run_gee,download_map);app.state.query_jobs=service
     @app.post('/research2/heat50/references',dependencies=[Depends(check_token)])
     def restore_reference50(body:dict):
