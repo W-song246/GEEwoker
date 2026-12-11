@@ -145,7 +145,7 @@ import copy,hashlib,json,math,os,time
 from pathlib import Path
 from datetime import timedelta
 
-FAST_HEAT50='native-two-zone-two-band-v1'
+FAST_HEAT50='native-two-zone-two-band-v2'
 RING_HEAT50=HEAT_REVISION49+'|equal-area-ring-v1'
 
 def _heat_geometry50(query,feature):
@@ -231,9 +231,10 @@ def heat50_statistics(query):
     urban=ee.Geometry(geo['urban']);rural=ee.Geometry(geo['rural']);bounds=d['bounds'];extent=ee.Geometry.Rectangle([bounds[0][1],bounds[0][0],bounds[1][1],bounds[1][0]],geodesic=False)
     zones=ee.FeatureCollection([ee.Feature(urban,{'role':'urban'}),ee.Feature(rural,{'role':'rural'})])
     projection=ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection()
+    grid=projection.getInfo()
     reducer=ee.Reducer.mean().combine(ee.Reducer.minMax(),sharedInputs=True).combine(ee.Reducer.count(),sharedInputs=True)
     def reduce_zones(image,reducer):
-        return image.reduceRegions(collection=zones,reducer=reducer,crs=projection,tileScale=4)
+        return image.reduceRegions(collection=zones,reducer=reducer,crs=grid['crs'],crsTransform=grid['transform'],tileScale=4)
     def dictionaries(fc):return fc.toList(2).map(lambda f:ee.Feature(f).toDictionary())
     def attach(image):
         return image.set('stats50',ee.Dictionary({'date':image.date().format('YYYY-MM-dd'),'zones':dictionaries(reduce_zones(image,reducer))}))
@@ -290,8 +291,8 @@ def thermal_factors50(query):
         v=im.select('NDVI').multiply(.0001);return v.updateMask(im.select('SummaryQA').eq(0).And(v.gte(-.2)).And(v.lte(1))).rename('ndvi').setDefaultProjection(im.select('NDVI').projection())
     def albedo(im):
         v=im.select('Albedo_WSA_shortwave').multiply(.001);return v.updateMask(im.select('BRDF_Albedo_Band_Mandatory_Quality_shortwave').eq(0).And(v.gte(0)).And(v.lte(1))).rename('albedo').setDefaultProjection(im.select('Albedo_WSA_shortwave').projection())
-    collections={'ndvi':ee.ImageCollection('MODIS/061/MOD13Q1').filterDate(query.start-timedelta(days=15),end).filterBounds(extent).map(vegetation),
-                 'ndbi':ee.ImageCollection('MODIS/061/MOD09A1').filterDate(query.start-timedelta(days=7),end).filterBounds(extent).map(reflectance),
+    collections={'ndvi':ee.ImageCollection('MODIS/061/MOD13Q1').filterDate((query.start-timedelta(days=15)).isoformat(),end).filterBounds(extent).map(vegetation),
+                 'ndbi':ee.ImageCollection('MODIS/061/MOD09A1').filterDate((query.start-timedelta(days=7)).isoformat(),end).filterBounds(extent).map(reflectance),
                  'albedo':ee.ImageCollection('MODIS/061/MCD43A3').filterDate(start,end).filterBounds(extent).map(albedo)}
     sizes=ee.Dictionary({k:v.size() for k,v in collections.items()}).getInfo();stack=mean;available=[]
     for name,collection in collections.items():
