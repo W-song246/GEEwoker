@@ -242,6 +242,9 @@ def heat50_statistics(query):
     raw=ee.Dictionary({'totals':dictionaries(reduce_zones(ee.Image.constant(1).rename('support'),ee.Reducer.count())),
                        'rows':collection.map(attach).aggregate_array('stats50')}).getInfo()
     totals={r['role']:int(r.get('count',r.get('support_count',0)) or 0) for r in raw['totals']}
+    for row in raw['rows']:
+        if any((z.get(p+'_count') or 0)>totals[z['role']] for z in row['zones'] for p in ('day','night')):
+            raise HTTPException(422,'Native-grid diagnostic: '+json.dumps({'totals':raw['totals'],'row':row,'grid':grid},ensure_ascii=False))
     if min(totals.values())<5:raise HTTPException(422,'城郊至少一侧不足5个原生温度像元。')
     for part in ('day','night'):
         output={'urban':[],'rural':[]}
