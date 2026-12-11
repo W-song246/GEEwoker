@@ -223,7 +223,7 @@ def _heat_collection50(query,extent):
     return ee.ImageCollection(city.DATASET).filterDate(query.start.isoformat(),(query.end+timedelta(days=1)).isoformat()).filterBounds(extent).map(prepare).sort('system:time_start')
 
 def _heat_stats_path50(query):
-    key=hashlib.sha256(json.dumps([FAST_HEAT50,_heat_query50(query)],sort_keys=True).encode()).hexdigest()
+    raw=_heat_query50(query);raw.pop('thermal_period',None);key=hashlib.sha256(json.dumps([FAST_HEAT50,raw],sort_keys=True).encode()).hexdigest()
     return Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))/('heat-fast50-'+key+'.json')
 
 def heat50_statistics(query):
@@ -277,8 +277,9 @@ def heat50_image(query,download_map):
         image=collection.map(lambda im:im.select(part).subtract(ee.Number(means.get(im.date().format('YYYY-MM-dd')))).rename('LST_C').toFloat()).mean()
         projection=ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection();image=image.setDefaultProjection(projection)
         image=image.clipToCollection(ee.FeatureCollection([ee.Feature(urban),ee.Feature(rural)]));png=download_map(image,extent,palette=['2455a4','55b8dc','f7f7e9','ffb256','c32d35'],minimum=-8,maximum=8,white_background=False)
-        count=temperature.native_reduce(image,urban,projection).getInfo();hot=temperature.native_reduce(image.updateMask(image.gt(0)),urban,projection).getInfo();n=count.get('LST_C_count') or 0
-        stats={'valid_urban_pixels':n,'hot_urban_pixels':hot.get('LST_C_count') or 0,'hot_area_fraction':(hot.get('LST_C_count') or 0)/n if n else None,'threshold_c':0,'definition':'城区有效原生网格中，逐日郊区基准温差平均值大于0℃的面积占比'}
+        area=ee.Image.pixelArea().rename('area').updateMask(image.mask()).setDefaultProjection(projection)
+        raw=ee.Dictionary({'valid_area':temperature.native_reduce(area,urban,projection,ee.Reducer.sum()),'hot_area':temperature.native_reduce(area.updateMask(image.gt(0)),urban,projection,ee.Reducer.sum())}).getInfo();valid_area=raw['valid_area'].get('area');hot_area=raw['hot_area'].get('area') or 0
+        stats={'valid_urban_area_m2':valid_area,'hot_urban_area_m2':hot_area,'hot_area_fraction':hot_area/valid_area if valid_area else None,'threshold_c':0,'definition':'城区有效原生网格内，逐日郊区基准温差平均值大于0℃的面积/有效观测面积；按像元与城区交集面积加权，缺测排除'}
     return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision','bounds')},'operation':'heat50_image','thermal_period':part,'source_mode':'live','status':'ready','map_png_base64':png,'map_statistics':stats,'map_scale':{'minimum':-8,'maximum':8,'unit':'°C'}}
 
 """QC-screened surface factors aggregated onto the unchanged MODIS LST grid."""
