@@ -242,12 +242,12 @@ def heat50_statistics(query):
     # Use the identical combined reducer for support and observations. A count-
     # only reducer rasterizes fragmented polygon edges differently from a
     # reducer shared with weighted means, and is not the same denominator.
-    raw=ee.Dictionary({'totals':dictionaries(reduce_zones(ee.Image.constant(1).rename('support'),reducer)),
+    raw=ee.Dictionary({'source_latest_millis':collection.aggregate_max('system:time_start'),'totals':dictionaries(reduce_zones(ee.Image.constant(1).rename('support'),reducer)),
                        'rows':collection.map(attach).aggregate_array('stats50')}).getInfo()
     totals={r['role']:int(r.get('count',r.get('support_count',0)) or 0) for r in raw['totals']}
     for row in raw['rows']:
         if any((z.get(p+'_count') or 0)>totals[z['role']] for z in row['zones'] for p in ('day','night')):
-            raise HTTPException(422,'Native-grid diagnostic: '+json.dumps({'totals':raw['totals'],'row':row,'grid':grid},ensure_ascii=False))
+            raise HTTPException(422,'原生网格像元计数超过同口径分母，已停止展示。')
     if min(totals.values())<5:raise HTTPException(422,'城郊至少一侧不足5个原生温度像元。')
     for part in ('day','night'):
         output={'urban':[],'rural':[]}
@@ -258,8 +258,10 @@ def heat50_statistics(query):
         rows,summary=paired_rows49(u,r)
         summary.update(urban_total_pixels=totals['urban'],rural_total_pixels=totals['rural'])
         d['daily' if part=='day' else 'night_daily']=rows;d['summary' if part=='day' else 'night_summary']=summary
-    d.update(status='ready',statistics_revision=FAST_HEAT50,statistic='Mean of jointly QC-valid daily urban-minus-rural differences',has_map=False,map_pending=True,
+    from datetime import datetime,timezone
+    d.update(source_latest_date=datetime.fromtimestamp(raw['source_latest_millis']/1000,tz=timezone.utc).date().isoformat() if raw.get('source_latest_millis') else None,status='ready',statistics_revision=FAST_HEAT50,statistic='Mean of jointly QC-valid daily urban-minus-rural differences',has_map=False,map_pending=True,
              elapsed_seconds=round(time.monotonic()-began,3),provenance={'thermal_dataset':city.DATASET,'native_thermal_grid':True,'quality':'QC mandatory=0; LST error<=2K','minimum_pixels':5,'minimum_coverage_percent':20,'aggregation':'同日、共同有效观测的城区减郊区，再对有效日期平均','urban_dataset':HEAT_SMOD49,'urban_epoch':geo['epoch'],'reference_classes':[11,12,13],'maximum_elevation_difference_m':100,'maximum_slope_degrees':5,'area_tolerance':.02,'sources':[{'title':'MODIS地表温度与质量控制','url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'},{'title':'GHSL城市化分类','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_SMOD_V2-0'}]})
+    if getattr(query,'reference','matched')=='ring':d['provenance'].update(reference_classes=None,maximum_elevation_difference_m=None,maximum_slope_degrees=None,reference_rule='城区边界外等面积几何环带，包含环带内实际地表类型')
     path=_heat_stats_path50(query);path.parent.mkdir(parents=True,exist_ok=True);tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(d,allow_nan=False),encoding='utf-8');os.replace(tmp,path)
     return d
 
