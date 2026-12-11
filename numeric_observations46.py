@@ -139,3 +139,182 @@ def heat_island49(query,download_map):
         png=download_map(image,extent,palette=['2455a4','55b8dc','f7f7e9','ffb256','c32d35'],minimum=-8,maximum=8,white_background=False)
     provenance={'urban_dataset':HEAT_SMOD49,'urban_epoch':geo['epoch'],'urban_class':30,'urban_rule':'所选行政范围内面积最大的GHSL城市中心区斑块','reference_classes':[11,12,13],'reference_rule':'外部同海拔平缓乡村参考区，与城市中心区等面积','terrain_dataset':'USGS/SRTMGL1_003','maximum_elevation_difference_m':100,'maximum_slope_degrees':5,'maximum_radius_m':50000,'area_tolerance':.02,'thermal_dataset':city.DATASET,'native_thermal_grid':True,'quality':'QC mandatory=0; LST error<=2K','minimum_pixels':5,'minimum_coverage_percent':20,'aggregation':'仅两区同时有效日期的每日温差再取平均','formula':'SUHI = mean(T_urban(day) - T_rural(day))','sources':[{'title':'GHSL城市化分类与年份','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_SMOD_V2-0'},{'title':'MODIS地表温度及质量控制','url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'},{'title':'SRTM高程数据','url':'https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003'}]}
     return {**temperature.metadata(query,'heat_island'),'source_mode':'live','boundary_revision':BOUNDARY_REVISION,'statistic':'Mean of jointly QC-valid daily urban-minus-rural temperature differences','boundary_geometry_sha256':hashlib.sha256(json.dumps(feature['geometry'],sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()).hexdigest(),'boundary_code':geo['boundary_code'],'boundary_file':filename,'method_revision':HEAT_REVISION49,'status':'ready','summary':summary,'daily':rows,'night_summary':night_summary,'night_daily':night_rows,'urban_feature':{'type':'Feature','properties':{'name':'城区 · GHSL城市中心区','role':'urban'},'geometry':geo['urban']},'rural_feature':{'type':'Feature','properties':{'name':'郊区 · 等面积参考区','role':'rural'},'geometry':geo['rural']},'geometry':{k:geo[k] for k in ('urban_area_m2','rural_area_m2','radius_m','area_ratio','urban_elevation_m','rural_elevation_m','overlap_m2','epoch','geometry_key')},'bounds':bounds,'map_png_base64':png,'map_scale':{'minimum':-8,'maximum':8,'unit':'°C','name':'像元温度减当日郊区均温，再对有效日期平均'},'provenance':provenance}
+
+"""Statistics first: both zones and both day/night bands on the native grid."""
+import copy,hashlib,json,math,os,time
+from pathlib import Path
+from datetime import timedelta
+
+FAST_HEAT50='native-two-zone-two-band-v1'
+RING_HEAT50=HEAT_REVISION49+'|equal-area-ring-v1'
+
+def _heat_geometry50(query,feature):
+    base=_heat_geometry49(query,feature)
+    if getattr(query,'reference','matched')!='ring':return base
+    key=hashlib.sha256(json.dumps([RING_HEAT50,base['geometry_key']],sort_keys=True).encode()).hexdigest()
+    path=Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))/('heat-ring50-'+key+'.json')
+    try:return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError,ValueError):pass
+    coordinates=ee.Geometry(base['urban']).centroid(1).coordinates().getInfo();zone=max(1,min(60,int((coordinates[0]+180)//6)+1));local=ee.Projection('EPSG:'+str(32600+zone))
+    core=ee.Geometry(base['urban']).transform(local,1);target=core.area(1,local);low=ee.Number(0);high=ee.Number(50000)
+    for _ in range(15):
+        middle=low.add(high).divide(2);a=core.buffer(middle,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).area(1,local);reaches=a.gte(target)
+        high=ee.Number(ee.Algorithms.If(reaches,middle,high));low=ee.Number(ee.Algorithms.If(reaches,low,middle))
+    rural=core.buffer(high,ee.ErrorMargin(1,'projected'),local).difference(core,1,local)
+    raw=ee.Dictionary({'rural':rural.transform('EPSG:4326',1),'rural_area_m2':rural.area(1,local),'overlap_m2':core.intersection(rural,1,local).area(1,local),'radius_m':high}).getInfo()
+    result={**base,**raw,'revision':RING_HEAT50,'geometry_key':key,'rural_elevation_m':None,'area_ratio':raw['rural_area_m2']/base['urban_area_m2']}
+    if abs(result['area_ratio']-1)>.02:raise HTTPException(422,'等面积环带校验未通过。')
+    path.parent.mkdir(parents=True,exist_ok=True);tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(result,allow_nan=False),encoding='utf-8');os.replace(tmp,path);return result
+
+def _heat_query50(query):
+    return query.model_dump(mode='json') if hasattr(query,'model_dump') else json.loads(query.json())
+
+def _heat_bounds50(geo):
+    points=[]
+    def visit(v):
+        if isinstance(v,list) and len(v)>=2 and all(isinstance(a,(int,float)) for a in v[:2]):points.append(v[:2])
+        elif isinstance(v,list):
+            for x in v:visit(x)
+    visit(geo['urban']['coordinates']);visit(geo['rural']['coordinates'])
+    if not points:raise ValueError('城郊边界为空。')
+    return [[min(p[1] for p in points),min(p[0] for p in points)],[max(p[1] for p in points),max(p[0] for p in points)]]
+
+def _heat_envelope50(query,operation):
+    city.validate_period(query)
+    if query.metric!='temperature':raise HTTPException(422,'城郊热岛计算使用地表温度。')
+    feature,filename=city.city_boundary(query.city,query.district)
+    geo=_heat_geometry50(query,feature)
+    return {**temperature.metadata(query,operation),'source_mode':'live','boundary_revision':BOUNDARY_REVISION,
+            'boundary_code':str(feature['properties']['adcode']),'boundary_file':filename,
+            'boundary_geometry_sha256':hashlib.sha256(json.dumps(feature['geometry'],sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()).hexdigest(),
+            'method_revision':geo['revision'],'reference_mode':getattr(query,'reference','matched'),'reference':geo,'bounds':_heat_bounds50(geo),
+            'urban_feature':{'type':'Feature','properties':{'name':'城区 · GHSL城市中心区','role':'urban'},'geometry':geo['urban']},
+            'rural_feature':{'type':'Feature','properties':{'name':'郊区 · 等面积外环带' if getattr(query,'reference','matched')=='ring' else '郊区 · 等面积乡村参考区','role':'rural'},'geometry':geo['rural']},
+            'geometry':{k:geo[k] for k in ('urban_area_m2','rural_area_m2','radius_m','area_ratio','urban_elevation_m','rural_elevation_m','overlap_m2','epoch','geometry_key')}}
+
+def heat50_geometry(query):
+    began=time.monotonic();d=_heat_envelope50(query,'heat50_geometry');d.update(status='ready',elapsed_seconds=round(time.monotonic()-began,3));return d
+
+def heat50_restore_reference(query,reference):
+    """Only called by the authenticated platform, using an archived GEE result."""
+    feature,_=city.city_boundary(query.city,query.district);code=str(feature['properties']['adcode']);epoch=min(2020,max(1975,(query.start.year//5)*5))
+    key=hashlib.sha256(json.dumps([HEAT_REVISION49,code,epoch,feature['geometry']],sort_keys=True,separators=(',',':')).encode()).hexdigest();ring=getattr(query,'reference','matched')=='ring';revision=RING_HEAT50 if ring else HEAT_REVISION49
+    if ring:key=hashlib.sha256(json.dumps([RING_HEAT50,key],sort_keys=True).encode()).hexdigest()
+    if reference.get('geometry_key')!=key or reference.get('revision')!=revision or reference.get('boundary_code')!=code or reference.get('epoch')!=epoch:raise HTTPException(422,'缓存参考区与官方范围不一致。')
+    if len(json.dumps(reference))>2_000_000:raise HTTPException(422,'参考区文件过大。')
+    for field in ('urban_area_m2','rural_area_m2','overlap_m2','radius_m'):
+        if not isinstance(reference.get(field),(int,float)) or not math.isfinite(reference[field]):raise HTTPException(422,'参考区参数无效。')
+    if reference['urban_area_m2']<4e6:raise HTTPException(422,'城区面积不足。')
+    ratio=reference['rural_area_m2']/reference['urban_area_m2']
+    if abs(ratio-1)>.02 or reference['overlap_m2']>max(100,reference['urban_area_m2']*.0001) or not 0<reference['radius_m']<=50000:raise HTTPException(422,'参考区校验未通过。')
+    _heat_bounds50(reference)
+    path=Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))/(('heat-ring50-' if ring else 'heat-geometry49-')+key+'.json')
+    with _heat_geometry_lock49:
+        path.parent.mkdir(parents=True,exist_ok=True);tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(reference,allow_nan=False),encoding='utf-8');os.replace(tmp,path);_heat_geometries49[key]=copy.deepcopy(reference)
+    return {'status':'ready','reference_key':key}
+
+def _heat_collection50(query,extent):
+    def prepare(image):
+        bands=[]
+        for part in ('Day','Night'):
+            qa=image.select('QC_'+part);valid=qa.bitwiseAnd(3).eq(0).And(qa.rightShift(6).bitwiseAnd(3).lte(1))
+            bands.append(image.select('LST_'+part+'_1km').multiply(.02).subtract(273.15).rename(part.lower()).updateMask(valid))
+        return bands[0].addBands(bands[1]).copyProperties(image,['system:time_start'])
+    return ee.ImageCollection(city.DATASET).filterDate(query.start.isoformat(),(query.end+timedelta(days=1)).isoformat()).filterBounds(extent).map(prepare).sort('system:time_start')
+
+def _heat_stats_path50(query):
+    key=hashlib.sha256(json.dumps([FAST_HEAT50,_heat_query50(query)],sort_keys=True).encode()).hexdigest()
+    return Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))/('heat-fast50-'+key+'.json')
+
+def heat50_statistics(query):
+    began=time.monotonic();d=_heat_envelope50(query,'heat50_statistics');geo=d['reference']
+    urban=ee.Geometry(geo['urban']);rural=ee.Geometry(geo['rural']);bounds=d['bounds'];extent=ee.Geometry.Rectangle([bounds[0][1],bounds[0][0],bounds[1][1],bounds[1][0]],geodesic=False)
+    zones=ee.FeatureCollection([ee.Feature(urban,{'role':'urban'}),ee.Feature(rural,{'role':'rural'})])
+    projection=ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection()
+    reducer=ee.Reducer.mean().combine(ee.Reducer.minMax(),sharedInputs=True).combine(ee.Reducer.count(),sharedInputs=True)
+    def reduce_zones(image,reducer):
+        return image.reduceRegions(collection=zones,reducer=reducer,crs=projection,tileScale=4)
+    def dictionaries(fc):return fc.toList(2).map(lambda f:ee.Feature(f).toDictionary())
+    def attach(image):
+        return image.set('stats50',ee.Dictionary({'date':image.date().format('YYYY-MM-dd'),'zones':dictionaries(reduce_zones(image,reducer))}))
+    collection=_heat_collection50(query,extent)
+    raw=ee.Dictionary({'totals':dictionaries(reduce_zones(ee.Image.constant(1).rename('support'),ee.Reducer.count())),
+                       'rows':collection.map(attach).aggregate_array('stats50')}).getInfo()
+    totals={r['role']:int(r.get('count',r.get('support_count',0)) or 0) for r in raw['totals']}
+    if min(totals.values())<5:raise HTTPException(422,'城郊至少一侧不足5个原生温度像元。')
+    for part in ('day','night'):
+        output={'urban':[],'rural':[]}
+        for row in raw['rows']:
+            for z in row['zones']:
+                output[z['role']].append({'date':row['date'],**{'LST_C_'+stat:z.get(part+'_'+stat) for stat in ('mean','min','max','count')}})
+        u=city.daily_rows(query,output['urban'],totals['urban']);r=city.daily_rows(query,output['rural'],totals['rural'])
+        rows,summary=paired_rows49(u,r)
+        summary.update(urban_total_pixels=totals['urban'],rural_total_pixels=totals['rural'])
+        d['daily' if part=='day' else 'night_daily']=rows;d['summary' if part=='day' else 'night_summary']=summary
+    d.update(status='ready',statistics_revision=FAST_HEAT50,statistic='Mean of jointly QC-valid daily urban-minus-rural differences',has_map=False,map_pending=True,
+             elapsed_seconds=round(time.monotonic()-began,3),provenance={'thermal_dataset':city.DATASET,'native_thermal_grid':True,'quality':'QC mandatory=0; LST error<=2K','minimum_pixels':5,'minimum_coverage_percent':20,'aggregation':'同日、共同有效观测的城区减郊区，再对有效日期平均','urban_dataset':HEAT_SMOD49,'urban_epoch':geo['epoch'],'reference_classes':[11,12,13],'maximum_elevation_difference_m':100,'maximum_slope_degrees':5,'area_tolerance':.02,'sources':[{'title':'MODIS地表温度与质量控制','url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'},{'title':'GHSL城市化分类','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_SMOD_V2-0'}]})
+    path=_heat_stats_path50(query);path.parent.mkdir(parents=True,exist_ok=True);tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(d,allow_nan=False),encoding='utf-8');os.replace(tmp,path)
+    return d
+
+def heat50_image(query,download_map):
+    try:d=json.loads(_heat_stats_path50(query).read_text(encoding='utf-8'))
+    except (OSError,ValueError):d=heat50_statistics(query)
+    geo=d['reference'];urban=ee.Geometry(geo['urban']);rural=ee.Geometry(geo['rural']);b=d['bounds'];extent=ee.Geometry.Rectangle([b[0][1],b[0][0],b[1][1],b[1][0]],geodesic=False)
+    valid=[r for r in d['daily'] if r['paired_valid']]
+    png=None;stats={}
+    if valid:
+        means=ee.Dictionary({r['date']:r['rural_c'] for r in valid});dates=[r['date'] for r in valid]
+        collection=_heat_collection50(query,extent).map(lambda im:im.set('heat_date50',im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('heat_date50',dates))
+        image=collection.map(lambda im:im.select('day').subtract(ee.Number(means.get(im.date().format('YYYY-MM-dd')))).rename('LST_C').toFloat()).mean()
+        projection=ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection();image=image.setDefaultProjection(projection)
+        image=image.clipToCollection(ee.FeatureCollection([ee.Feature(urban),ee.Feature(rural)]));png=download_map(image,extent,palette=['2455a4','55b8dc','f7f7e9','ffb256','c32d35'],minimum=-8,maximum=8,white_background=False)
+        count=temperature.native_reduce(image,urban,projection).getInfo();hot=temperature.native_reduce(image.updateMask(image.gt(0)),urban,projection).getInfo();n=count.get('LST_C_count') or 0
+        stats={'valid_urban_pixels':n,'hot_urban_pixels':hot.get('LST_C_count') or 0,'hot_area_fraction':(hot.get('LST_C_count') or 0)/n if n else None,'threshold_c':0,'definition':'城区有效原生网格中，逐日郊区基准温差平均值大于0℃的面积占比'}
+    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision','bounds')},'operation':'heat50_image','source_mode':'live','status':'ready','map_png_base64':png,'map_statistics':stats,'map_scale':{'minimum':-8,'maximum':8,'unit':'°C'}}
+
+"""QC-screened surface factors aggregated onto the unchanged MODIS LST grid."""
+def thermal_factors50(query):
+    began=time.monotonic();d=_heat_envelope50(query,'thermal_factors50');geo=d['reference'];b=d['bounds']
+    extent=ee.Geometry.Rectangle([b[0][1],b[0][0],b[1][1],b[1][0]],geodesic=False)
+    zones=ee.FeatureCollection([ee.Feature(ee.Geometry(geo['urban'])),ee.Feature(ee.Geometry(geo['rural']))]);area=zones.geometry(1)
+    projection=ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection()
+    start=query.start.isoformat();end=(query.end+timedelta(days=1)).isoformat();days=(query.end-query.start).days+1
+    def native(image):return image.reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(projection)
+    lst=_heat_collection50(query,extent).select('day');mean=lst.mean().rename('lst_c').setDefaultProjection(projection)
+    mean=mean.updateMask(lst.count().gte(max(1,math.ceil(days*.2))))
+    def reflectance(im):
+        qa=im.select('StateQA');bandqa=im.select('QA');good=qa.bitwiseAnd(3).eq(0).And(qa.rightShift(2).bitwiseAnd(1).eq(0)).And(qa.rightShift(8).bitwiseAnd(3).eq(0)).And(qa.rightShift(10).bitwiseAnd(1).eq(0)).And(qa.rightShift(12).bitwiseAnd(1).eq(0)).And(qa.rightShift(15).bitwiseAnd(1).eq(0)).And(bandqa.rightShift(6).bitwiseAnd(15).eq(0)).And(bandqa.rightShift(22).bitwiseAnd(15).eq(0))
+        nir=im.select('sur_refl_b02').multiply(.0001);swir=im.select('sur_refl_b06').multiply(.0001);den=swir.add(nir)
+        return swir.subtract(nir).divide(den).rename('ndbi').updateMask(good.And(den.abs().gt(.001))).setDefaultProjection(im.select('sur_refl_b02').projection())
+    def vegetation(im):
+        v=im.select('NDVI').multiply(.0001);return v.updateMask(im.select('SummaryQA').eq(0).And(v.gte(-.2)).And(v.lte(1))).rename('ndvi').setDefaultProjection(im.select('NDVI').projection())
+    def albedo(im):
+        v=im.select('Albedo_WSA_shortwave').multiply(.001);return v.updateMask(im.select('BRDF_Albedo_Band_Mandatory_Quality_shortwave').eq(0).And(v.gte(0)).And(v.lte(1))).rename('albedo').setDefaultProjection(im.select('Albedo_WSA_shortwave').projection())
+    collections={'ndvi':ee.ImageCollection('MODIS/061/MOD13Q1').filterDate(query.start-timedelta(days=15),end).filterBounds(extent).map(vegetation),
+                 'ndbi':ee.ImageCollection('MODIS/061/MOD09A1').filterDate(query.start-timedelta(days=7),end).filterBounds(extent).map(reflectance),
+                 'albedo':ee.ImageCollection('MODIS/061/MCD43A3').filterDate(start,end).filterBounds(extent).map(albedo)}
+    sizes=ee.Dictionary({k:v.size() for k,v in collections.items()}).getInfo();stack=mean;available=[]
+    for name,collection in collections.items():
+        if sizes[name]:
+            first=ee.Image(collection.first());composite=collection.mean().setDefaultProjection(first.projection());stack=stack.addBands(native(composite));available.append(name)
+    land=ee.ImageCollection('MODIS/061/MCD12Q1').filter(ee.Filter.calendarRange(2001,min(2024,query.start.year),'year')).sort('system:time_start',False).first();land=ee.Image(land);lc=land.select('LC_Type1');landyear=int(land.date().format('YYYY').getInfo())
+    for name,mask in [('tree_fraction',lc.gte(1).And(lc.lte(5))),('built_fraction',lc.eq(13)),('water_fraction',lc.eq(17))]:
+        stack=stack.addBands(native(mask.updateMask(lc.gte(1).And(lc.lte(17))).toFloat().rename(name)));available.append(name)
+    dem=ee.Image('USGS/SRTMGL1_003').select('elevation');stack=stack.addBands(native(dem.rename('elevation_m'))).addBands(native(ee.Terrain.slope(dem).rename('slope_deg')));available+=['elevation_m','slope_deg']
+    # Land-cover fractions and slope remain measured covariates, never invented
+    # impervious/building density values. No interpolated labels are introduced.
+    stack=stack.addBands(ee.Image.pixelLonLat()).addBands(ee.Image.pixelCoordinates(projection).rename(['grid_x','grid_y'])).clipToCollection(zones)
+    raw=stack.sample(region=extent,projection=projection,numPixels=2400,seed=5011,dropNulls=False,tileScale=4,geometries=False).getInfo()
+    rows=[]
+    for feature in raw['features']:
+        p=feature['properties']
+        if isinstance(p.get('lst_c'),(int,float)) and math.isfinite(p['lst_c']):rows.append({k:v for k,v in p.items() if isinstance(v,(int,float)) and math.isfinite(v)})
+    if len(rows)<40:raise HTTPException(422,'共同有效原生网格不足40个；请扩大到城市范围或延长观测时段。')
+    sources=[{'id':'lst_c','title':'MOD11A1 日地表温度','dataset':city.DATASET,'resolution_m':1000,'url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1','quality':'QC mandatory=0；误差等级≤2K；时段有效天数≥20%'},
+      {'id':'ndvi','title':'MOD13Q1 植被指数','dataset':'MODIS/061/MOD13Q1','resolution_m':250,'url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD13Q1','quality':'SummaryQA=0；16天合成，与查询时段重叠的记录'},
+      {'id':'ndbi','title':'MOD09A1 建成区光谱指数','dataset':'MODIS/061/MOD09A1','resolution_m':500,'url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD09A1','quality':'清空、无阴影/卷云/雪；NIR/SWIR最高质量；(SWIR−NIR)/(SWIR+NIR)'},
+      {'id':'albedo','title':'MCD43A3 短波白天空反照率','dataset':'MODIS/061/MCD43A3','resolution_m':500,'url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD43A3','quality':'完整BRDF反演；以记录日期为中心的16天窗口，仅用于回顾性因子分析'},
+      {'id':'landcover','title':'MCD12Q1 地表覆盖分类','dataset':'MODIS/061/MCD12Q1','year':landyear,'resolution_m':500,'url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD12Q1','quality':'森林1—5类、建成13类、水体17类；分类面积占比，不等于精确不透水面/建筑密度'},
+      {'id':'terrain','title':'SRTM 高程与坡度','dataset':'USGS/SRTMGL1_003','resolution_m':30,'url':'https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003','quality':'原始高程与推导坡度按面积聚合'}]
+    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision','bounds','reference_mode')},'operation':'thermal_factors50','status':'ready','source_mode':'live','rows':rows,'features':available,'sample_count':len(rows),'sampling':{'seed':5011,'maximum':2400,'grid':'MOD11A1 original projection and transform','resampling':'各细网格因子按面积平均到MODIS温度原生网格；温度不重采样','missing':'缺测保留；模型仅使用其所需因子共同有效样本','landcover_year':landyear,'days':days},'sources':sources,'elapsed_seconds':round(time.monotonic()-began,3)}
+
