@@ -106,8 +106,62 @@ def _build_stack63(query):
                     {'id':'population_density_km2','title':'GHSL 估算人口密度背景','dataset':'JRC/GHSL/P2023A/GHS_POP','year':geo['epoch'],'resolution_m':100,'url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_POP','quality':'原网格人数除以原网格面积，转为人/km²后面积加权聚合；'+str(geo['epoch'])+'年估算基线，不将抽样密度相加为总人数'}])
     sources.append({'id':'building_height_m','title':'GHSL 网格平均建筑高度','dataset':'JRC/GHSL/P2023A/GHS_BUILT_H','year':2018,'resolution_m':100,'unit':'m','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_BUILT_H','quality':'网格平均建筑高度；按面积聚合到温度原生网格'})
     sources.append(gdp_source)
-    d.update(sources=sources,features=available,target='suhi_c',thermal_period=period,paired_dates=dates,sampling={'seed':5011,'maximum':2400,'grid':'MOD11A1 original projection and transform','resolution_m':1000,'resampling':'细网格因子按面积平均到温度原生网格；温度不重采样','aggregation':'先逐日减同日郊区均温，再按有效日期聚合；每个网格保留其有效观测','landcover_year':landyear,'days':days,'paired_days':len(dates)})
+    d.update(sources=sources,features=available,target='suhi_c',thermal_period=period,paired_dates=dates,sampling={'seed':5011,'maximum':2400,'grid':'MOD11A1 original projection and transform','resolution_m':1000,'resampling':'细网格因子按面积平均到温度原生网格；温度不重采样','missing':'缺失因子保持为空；相关分析分别使用各因子的有效配对，不填造像元。','domain':'城区及其郊区参考范围','aggregation':'先逐日减同日郊区均温，再按有效日期聚合；每个网格保留其有效观测','landcover_year':landyear,'days':days,'paired_days':len(dates)})
     return d,stack,display_stack,extent,area,projection
+
+def _native_view63(query,factor,d,scope):
+    """Render each source on its own grid, even without valid thermal pairs."""
+    def reflectance(im):
+        qa=im.select('StateQA');bandqa=im.select('QA');good=qa.bitwiseAnd(3).eq(0).And(qa.rightShift(2).bitwiseAnd(1).eq(0)).And(qa.rightShift(8).bitwiseAnd(3).eq(0)).And(qa.rightShift(10).bitwiseAnd(1).eq(0)).And(qa.rightShift(12).bitwiseAnd(1).eq(0)).And(qa.rightShift(15).bitwiseAnd(1).eq(0)).And(bandqa.rightShift(6).bitwiseAnd(15).eq(0)).And(bandqa.rightShift(22).bitwiseAnd(15).eq(0))
+        nir=im.select('sur_refl_b02').multiply(.0001);swir=im.select('sur_refl_b06').multiply(.0001);den=swir.add(nir)
+        return swir.subtract(nir).divide(den).rename('ndbi').updateMask(good.And(den.abs().gt(.001))).setDefaultProjection(im.select('sur_refl_b02').projection())
+    def vegetation(im):
+        v=im.select('NDVI').multiply(.0001);return v.updateMask(im.select('SummaryQA').eq(0).And(v.gte(-.2)).And(v.lte(1))).rename('ndvi').setDefaultProjection(im.select('NDVI').projection())
+    def albedo(im):
+        v=im.select('Albedo_WSA_shortwave').multiply(.001);return v.updateMask(im.select('BRDF_Albedo_Band_Mandatory_Quality_shortwave').eq(0).And(v.gte(0)).And(v.lte(1))).rename('albedo').setDefaultProjection(im.select('Albedo_WSA_shortwave').projection())
+    start=query.start.isoformat();end=(query.end+timedelta(days=1)).isoformat();epoch=d['reference']['epoch']
+    catalog={
+      'ndvi':('MODIS/061/MOD13Q1','MOD13Q1 植被指数',250,'SummaryQA=0；16天合成，与查询时段重叠的原始250m观测'),
+      'ndbi':('MODIS/061/MOD09A1','MOD09A1 建成光谱指数',500,'清空、无阴影/卷云/雪；NIR/SWIR最高质量；原始500m观测'),
+      'albedo':('MODIS/061/MCD43A3','MCD43A3 短波白天空反照率',500,'完整BRDF反演；以记录日期为中心的16天窗口，仅用于回顾性分析')}
+    if factor in catalog:
+        dataset,title,resolution,quality=catalog[factor];offset={'ndvi':15,'ndbi':7,'albedo':0}[factor]
+        collection=ee.ImageCollection(dataset).filterDate((query.start-timedelta(days=offset)).isoformat(),end).filterBounds(scope)
+        if not collection.size().getInfo():raise HTTPException(422,'所选时段没有'+title+'源观测。')
+        mapper={'ndvi':vegetation,'ndbi':reflectance,'albedo':albedo}[factor];images=collection.map(mapper)
+        image=images.mean().setDefaultProjection(ee.Image(images.first()).projection())
+        source={'id':factor,'title':title,'dataset':dataset,'resolution_m':resolution,'unit':UNITS63[factor],'quality':quality,'url':'https://developers.google.com/earth-engine/datasets/catalog/'+dataset.replace('/','_')}
+        dates=collection.map(lambda im:im.set('source_date63',im.date().format('YYYY-MM-dd'))).aggregate_array('source_date63').getInfo()
+        return image,[source],dates,False
+    if factor in ('suhi_c','lst_c'):
+        stats=_statistics63(query);period=getattr(query,'thermal_period','day');valid=[r for r in stats['night_daily' if period=='night' else 'daily'] if r['paired_valid']]
+        if not valid:raise HTTPException(422,'该时段没有城郊共同有效日期，不能生成热岛专题影像。背景因子专题仍可查看。')
+        dates=[r['date'] for r in valid];refs=ee.Dictionary({r['date']:r['rural_c'] for r in valid});projection=ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection()
+        observations=_heat_collection50(query,scope).map(lambda im:im.set('date63',im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('date63',dates));temperature=observations.select(period)
+        image=observations.map(lambda im:im.select(period).subtract(ee.Number(refs.get(im.date().format('YYYY-MM-dd')))).rename('suhi_c').toFloat()).mean() if factor=='suhi_c' else temperature.mean().rename('lst_c')
+        image=image.setDefaultProjection(projection).updateMask(temperature.count().gte(max(1,math.ceil(len(dates)*.2))))
+        return image,[{'id':factor,'title':'MOD11A1 同日城郊参考的地表热岛' if factor=='suhi_c' else 'MOD11A1 地表温度','dataset':city.DATASET,'resolution_m':1000,'unit':'℃','quality':'城郊共同有效日期；每个显示网格至少覆盖20%的共同有效日期','url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'}],dates,False
+    if factor in ('tree_fraction','built_fraction','water_fraction'):
+        if query.start.year<2001:raise HTTPException(422,'MCD12Q1地表覆盖从2001年开始；本时段该专题不可用，其余专题继续显示。')
+        land=ee.Image(ee.ImageCollection('MODIS/061/MCD12Q1').filter(ee.Filter.calendarRange(2001,min(2024,query.start.year),'year')).sort('system:time_start',False).first());lc=land.select('LC_Type1');year=int(land.date().format('YYYY').getInfo())
+        image={'tree_fraction':lc.gte(1).And(lc.lte(5)),'built_fraction':lc.eq(13),'water_fraction':lc.eq(17)}[factor].updateMask(lc.gte(1).And(lc.lte(17))).toFloat().rename(factor)
+        source={'id':factor,'title':'MCD12Q1 地表覆盖分类专题','dataset':'MODIS/061/MCD12Q1','year':year,'resolution_m':500,'quality':'森林1—5类、建成13类、水体17类；原始500m分类网格，模型按面积聚合为比例','url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD12Q1'}
+    elif factor in ('elevation_m','slope_deg'):
+        dem=ee.Image('USGS/SRTMGL1_003').select('elevation');image=(ee.Terrain.slope(dem) if factor=='slope_deg' else dem).rename(factor)
+        source={'id':factor,'title':'SRTM 高程与坡度','dataset':'USGS/SRTMGL1_003','year':2000,'resolution_m':30,'quality':'原始高程与推导坡度，显示保留30m网格；分析按面积聚合','url':'https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003'}
+    elif factor=='building_height_m':
+        image=ee.Image('JRC/GHSL/P2023A/GHS_BUILT_H/2018').select('built_height');image=image.updateMask(image.gte(0)).rename(factor)
+        source={'id':factor,'title':'GHSL 网格平均建筑高度','dataset':'JRC/GHSL/P2023A/GHS_BUILT_H','year':2018,'resolution_m':100,'quality':'原始100m网格平均建筑高度，不等于单栋楼高；模型按面积聚合','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_BUILT_H'}
+    elif factor in ('built_surface_fraction','population_density_km2'):
+        is_population=factor=='population_density_km2';dataset='JRC/GHSL/P2023A/'+('GHS_POP' if is_population else 'GHS_BUILT_S');band='population_count' if is_population else 'built_surface';raw=ee.Image(dataset+'/'+str(epoch)).select(band)
+        image=raw.divide(ee.Image.pixelArea()).multiply(1e6 if is_population else 1).rename(factor).setDefaultProjection(raw.projection())
+        source={'id':factor,'title':'GHSL 估算人口密度背景' if is_population else 'GHSL 建成地表面积占比','dataset':dataset,'year':epoch,'resolution_m':100,'quality':'原始100m背景；人数/像元面积转换为人/km²' if is_population else '建成面积m²/原网格面积；显示原始100m网格','url':'https://developers.google.com/earth-engine/datasets/catalog/'+dataset.replace('/','_')}
+    elif factor=='gdp_density_ppp_km2':
+        image,source=_gdp63(query,None)
+        if image is None:raise HTTPException(422,source['quality'])
+    else:raise HTTPException(422,'该因子暂无专题显示接口。')
+    source['unit']=UNITS63[factor]
+    return image,[source],[],True
 
 def heat50_factors63(query,download_map=None):
     began=time.monotonic();d,stack,_,extent,area,projection=stack63(query)
@@ -148,12 +202,13 @@ def _landsat63(query):
 def heat50_layer63(query,download_map):
     began=time.monotonic();factor=getattr(query,'factor','suhi_c');product=getattr(query,'product','modis');display=getattr(query,'display','local')
     if factor not in PALETTES63 and factor!='mndwi':raise HTTPException(422,'未知因子图层。')
+    background=False
     if product=='landsat':
         if factor not in ('suhi_c','lst_c','ndvi','ndbi','mndwi'):raise HTTPException(422,'该因子使用对应专题的原始数据产品。')
         d,bands,scope,projection,dates=_landsat63(query);sources=[{'id':factor,'title':'Landsat 8/9 同景质量筛选专题','dataset':'LANDSAT/LC08/C02/T1_L2 + LC09','resolution_m':100 if factor in ('lst_c','suhi_c') else 30,'unit':UNITS63.get(factor,'MNDWI'),'url':'https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC09_C02_T1_L2','quality':'白天过境；温度原始热红外100m、产品30m，计算使用100m网格；逐景减同景郊区均温后聚合'}]
     else:
-        d,_,bands,_,_,projection=stack63(query);feature,_=city.city_boundary(query.city,query.district);scope=ee.Geometry(feature['geometry']);dates=d['paired_dates'];sources=d['sources']
-        if factor not in ['suhi_c','lst_c',*d['features']]:raise HTTPException(422,'所选因子没有可用观测；请查看专题中的来源与缺测说明。')
+        d=_heat_envelope50(query,'heat50_layer63');feature,_=city.city_boundary(query.city,query.district);scope=ee.Geometry(feature['geometry'])
+        bands,sources,dates,background=_native_view63(query,factor,d,scope);projection=bands.projection()
     image=bands.select(factor).clip(scope).rename('value')
     if factor not in ('suhi_c','lst_c'):projection=bands.select(factor).projection()
     distribution=image.reduceRegion(reducer=ee.Reducer.percentile([2,50,98]).combine(ee.Reducer.minMax(),sharedInputs=True).combine(ee.Reducer.count(),sharedInputs=True),geometry=scope,crs=projection,maxPixels=3e7,tileScale=4).getInfo()
@@ -165,4 +220,4 @@ def heat50_layer63(query,download_map):
     palette=PALETTES63.get(factor,['2455a4','f7f7e9','308b76']);png=download_map(image,scope,palette=palette,minimum=low,maximum=high,white_background=False)
     coords=scope.bounds(1).coordinates().getInfo()[0];bounds=[[min(x[1] for x in coords),min(x[0] for x in coords)],[max(x[1] for x in coords),max(x[0] for x in coords)]]
     source_id='landcover' if factor in ('tree_fraction','built_fraction','water_fraction') else 'terrain' if factor in ('elevation_m','slope_deg') else 'lst_c' if factor=='suhi_c' else factor
-    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision')},'operation':'heat50_layer63','source_mode':'live','status':'ready','map_png_base64':png,'bounds':bounds,'factor':factor,'product':product,'thermal_period':getattr(query,'thermal_period','day'),'display':display,'dates':dates,'sources':[s for s in sources if s['id']==source_id or product=='landsat'],'distribution':distribution,'map_scale':{'minimum':low,'maximum':high,'unit':UNITS63.get(factor,'MNDWI'),'palette':palette,'mode':display,'rule':'统一色标' if display=='fixed' else '本区有效像元2—98百分位显示增强；温差以0为中心，超出显示范围饱和着色，原始数值保留'},'elapsed_seconds':round(time.monotonic()-began,3)}
+    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision')},'operation':'heat50_layer63','source_mode':'live','status':'ready','map_png_base64':png,'bounds':bounds,'factor':factor,'product':product,'background':background,'thermal_period':getattr(query,'thermal_period','day'),'display':display,'dates':dates,'sources':sources,'distribution':distribution,'map_scale':{'minimum':low,'maximum':high,'unit':UNITS63.get(factor,'MNDWI'),'palette':palette,'mode':display,'rule':'统一色标' if display=='fixed' else '本区有效像元2—98百分位显示增强；温差以0为中心，超出显示范围饱和着色，原始数值保留'},'elapsed_seconds':round(time.monotonic()-began,3)}
