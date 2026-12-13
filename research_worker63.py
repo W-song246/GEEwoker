@@ -61,7 +61,7 @@ def _build_stack63(query):
     observed=_heat_collection50(query,extent).map(lambda im:im.set('research_date63',im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('research_date63',dates))
     lst=observed.select(period)
     mean=lst.mean().rename('lst_c').setDefaultProjection(projection)
-    suhi=observed.map(lambda im:im.select(period).subtract(ee.Number(references.get(im.date().format('YYYY-MM-dd')))).rename('suhi_c')).mean().setDefaultProjection(projection)
+    suhi=observed.map(lambda im:im.select(period).subtract(ee.Number(references.get(im.date().format('YYYY-MM-dd')))).rename('suhi_c').toFloat()).mean().setDefaultProjection(projection)
     support=lst.count().gte(max(1,math.ceil(len(valid)*.2)))
     mean=mean.updateMask(support).addBands(suhi.updateMask(support))
     def reflectance(im):
@@ -137,7 +137,7 @@ def _landsat63(query):
         count=ee.Number(reduced.get('lst_c_count',0));ok=count.gte(5).And(count.divide(ee.Number(total).max(1)).gte(.2))
         value=ee.Algorithms.If(ok,reduced.get('lst_c_mean'),None)
         suhi=native.subtract(ee.Number(ee.Algorithms.If(ok,reduced.get('lst_c_mean'),0))).rename('suhi_c').updateMask(ee.Image.constant(ok))
-        return native.addBands(suhi).addBands(optical).set('rural_ref63',value).set('scene_date63',im.date().format('YYYY-MM-dd'))
+        return native.addBands(suhi).addBands(optical).toFloat().set('rural_ref63',value).set('scene_date63',im.date().format('YYYY-MM-dd'))
     prepared=collection.map(prepare).filter(ee.Filter.notNull(['rural_ref63']))
     dates=prepared.aggregate_array('scene_date63').getInfo()
     if not dates:raise HTTPException(422,'本时段Landsat郊区参考观测不足，无法生成可核验的精细热岛图。')
