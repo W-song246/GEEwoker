@@ -31,7 +31,7 @@ def _gdp63(query,projection):
         candidates=[b for b in bands if re.search(r'(?<!\d)'+str(year)+r'(?!\d)',b)]
         if len(candidates)!=1:raise ValueError('GDP year band unavailable')
         raw=ee.Image(asset).select(candidates[0]);density=raw.divide(ee.Image.pixelArea()).multiply(1e6).updateMask(raw.gte(0)).rename('gdp_density_ppp_km2').setDefaultProjection(raw.projection())
-        return density.reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(projection),source
+        return density,source
     except Exception:
         return None,{**source,'available':False,'quality':'当前公开GDP图层未能取得匹配年份；其余因子继续计算，报告如实保留缺口。'}
 
@@ -75,13 +75,14 @@ def _build_stack63(query):
     collections={'ndvi':ee.ImageCollection('MODIS/061/MOD13Q1').filterDate((query.start-timedelta(days=15)).isoformat(),end).filterBounds(extent).map(vegetation),
                  'ndbi':ee.ImageCollection('MODIS/061/MOD09A1').filterDate((query.start-timedelta(days=7)).isoformat(),end).filterBounds(extent).map(reflectance),
                  'albedo':ee.ImageCollection('MODIS/061/MCD43A3').filterDate(start,end).filterBounds(extent).map(albedo)}
-    sizes=ee.Dictionary({k:v.size() for k,v in collections.items()}).getInfo();stack=mean;available=[]
+    sizes=ee.Dictionary({k:v.size() for k,v in collections.items()}).getInfo();stack=mean;display_stack=mean;available=[]
     for name,collection in collections.items():
         if sizes[name]:
-            first=ee.Image(collection.first());composite=collection.mean().setDefaultProjection(first.projection());stack=stack.addBands(native(composite));available.append(name)
+            first=ee.Image(collection.first());composite=collection.mean().setDefaultProjection(first.projection());stack=stack.addBands(native(composite));display_stack=display_stack.addBands(composite);available.append(name)
     land=ee.ImageCollection('MODIS/061/MCD12Q1').filter(ee.Filter.calendarRange(2001,min(2024,query.start.year),'year')).sort('system:time_start',False).first();land=ee.Image(land);lc=land.select('LC_Type1');landyear=int(land.date().format('YYYY').getInfo())
     for name,mask in [('tree_fraction',lc.gte(1).And(lc.lte(5))),('built_fraction',lc.eq(13)),('water_fraction',lc.eq(17))]:
-        stack=stack.addBands(native(mask.updateMask(lc.gte(1).And(lc.lte(17))).toFloat().rename(name)));available.append(name)
+        layer=mask.updateMask(lc.gte(1).And(lc.lte(17))).toFloat().rename(name)
+        stack=stack.addBands(native(layer));display_stack=display_stack.addBands(layer);available.append(name)
     dem=ee.Image('USGS/SRTMGL1_003').select('elevation');stack=stack.addBands(native(dem.rename('elevation_m'))).addBands(native(ee.Terrain.slope(dem).rename('slope_deg')));available+=['elevation_m','slope_deg']
     built=ee.Image('JRC/GHSL/P2023A/GHS_BUILT_S/'+str(geo['epoch'])).select('built_surface');built_fraction=built.divide(ee.Image.pixelArea()).clamp(0,1).rename('built_surface_fraction').setDefaultProjection(built.projection());stack=stack.addBands(native(built_fraction));available.append('built_surface_fraction')
     population=ee.Image('JRC/GHSL/P2023A/GHS_POP/'+str(geo['epoch'])).select('population_count');density=population.divide(ee.Image.pixelArea()).multiply(1e6).rename('population_density_km2').setDefaultProjection(population.projection());stack=stack.addBands(native(density));available.append('population_density_km2')
@@ -89,10 +90,11 @@ def _build_stack63(query):
     height=height.updateMask(height.gte(0)).rename('building_height_m')
     stack=stack.addBands(native(height));available.append('building_height_m')
     gdp,gdp_source=_gdp63(query,projection)
-    if gdp is not None:stack=stack.addBands(gdp);available.append('gdp_density_ppp_km2')
+    if gdp is not None:stack=stack.addBands(native(gdp));available.append('gdp_density_ppp_km2')
     # Land-cover fractions and slope remain measured covariates, never invented
     # impervious/building density values. No interpolated labels are introduced.
-    display_stack=stack
+    display_stack=display_stack.addBands(dem.rename('elevation_m')).addBands(ee.Terrain.slope(dem).rename('slope_deg')).addBands(built_fraction).addBands(density).addBands(height)
+    if gdp is not None:display_stack=display_stack.addBands(gdp)
     stack=stack.addBands(ee.Image.pixelLonLat()).addBands(ee.Image.pixelCoordinates(projection).rename(['grid_x','grid_y'])).clipToCollection(zones)
     sources=[{'id':'lst_c','title':'MOD11A1 日地表温度','dataset':city.DATASET,'resolution_m':1000,'url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1','quality':'QC mandatory=0；误差等级≤2K；时段有效天数≥20%'},
       {'id':'ndvi','title':'MOD13Q1 植被指数','dataset':'MODIS/061/MOD13Q1','resolution_m':250,'url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD13Q1','quality':'SummaryQA=0；16天合成，与查询时段重叠的记录'},
@@ -139,7 +141,8 @@ def _landsat63(query):
     prepared=collection.map(prepare).filter(ee.Filter.notNull(['rural_ref63']))
     dates=prepared.aggregate_array('scene_date63').getInfo()
     if not dates:raise HTTPException(422,'本时段Landsat郊区参考观测不足，无法生成可核验的精细热岛图。')
-    bands=prepared.mean().setDefaultProjection(projection)
+    optical_projection=ee.Image(collection.first()).select('SR_B4').projection()
+    bands=prepared.select(['lst_c','suhi_c']).mean().setDefaultProjection(projection).addBands(prepared.select(['ndvi','ndbi','mndwi']).mean().setDefaultProjection(optical_projection))
     return d,bands,scope,projection,dates
 
 def heat50_layer63(query,download_map):
@@ -152,6 +155,7 @@ def heat50_layer63(query,download_map):
         d,_,bands,_,_,projection=stack63(query);feature,_=city.city_boundary(query.city,query.district);scope=ee.Geometry(feature['geometry']);dates=d['paired_dates'];sources=d['sources']
         if factor not in ['suhi_c','lst_c',*d['features']]:raise HTTPException(422,'所选因子没有可用观测；请查看专题中的来源与缺测说明。')
     image=bands.select(factor).clip(scope).rename('value')
+    if factor not in ('suhi_c','lst_c'):projection=bands.select(factor).projection()
     distribution=image.reduceRegion(reducer=ee.Reducer.percentile([2,50,98]).combine(ee.Reducer.minMax(),sharedInputs=True).combine(ee.Reducer.count(),sharedInputs=True),geometry=scope,crs=projection,maxPixels=3e7,tileScale=4).getInfo()
     if not distribution.get('value_count'):raise HTTPException(422,'所选因子在当前研究范围没有有效像元。')
     low=distribution.get('value_p2');high=distribution.get('value_p98')
