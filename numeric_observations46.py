@@ -82,23 +82,23 @@ def _heat_geometry49(query,feature):
             if isinstance(v,list) and len(v)>=2 and isinstance(v[0],(int,float)):yield v
             elif isinstance(v,list):
                 for item in v:yield from points(item)
-        longitudes=[ee.Feature(centres.first()).geometry().centroid(1).transform('EPSG:4326',1).coordinates().getInfo()[0]]
+        longitudes=[ee.Geometry(first['geometry']).centroid(1).transform('EPSG:4326',1).coordinates().getInfo()[0]]
         zone=max(1,min(60,int(((min(longitudes)+max(longitudes))/2+180)//6)+1))
         local=ee.Projection('EPSG:'+str(32600+zone))
-        core=ee.Feature(centres.first()).geometry().transform(local,1);target=core.area(1,local)
+        core=ee.Geometry(ee.Geometry(first['geometry']).transform(local,1).getInfo());target=core.area(1,local).getInfo()
         dem=ee.Image('USGS/SRTMGL1_003').select('elevation')
         elevation=dem.reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(proj)
         slope=ee.Terrain.slope(dem).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(proj)
-        core_elevation=ee.Number(elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=core,crs=proj,maxPixels=2e7).get('elevation'))
+        core_elevation=ee.Number(elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=core,crs=proj,maxPixels=2e7,tileScale=4).get('elevation').getInfo())
         eligible=smod.gte(11).And(smod.lte(13)).And(elevation.subtract(core_elevation).abs().lte(100)).And(slope.lte(5))
-        rural_geometry=vectors(eligible,core.buffer(50000,ee.ErrorMargin(1,'projected'),local)).map(lambda f:f.setGeometry(f.geometry().transform(local,1))).geometry(1).difference(core,1,local)
+        rural_geometry=ee.Geometry(vectors(eligible,core.buffer(50000,ee.ErrorMargin(1,'projected'),local)).map(lambda f:f.setGeometry(f.geometry().transform(local,1))).geometry(1).difference(core,1,local).getInfo())
         # Each iteration reuses vector geometry. No raster coarsening or bestEffort.
-        low=ee.Number(0);high=ee.Number(50000)
+        low=0.;high=50000.
         for _ in range(15):
-            middle=low.add(high).divide(2)
-            a=core.buffer(middle,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).intersection(rural_geometry,1,local).area(1,local)
-            reaches=a.gte(target)
-            high=ee.Number(ee.Algorithms.If(reaches,middle,high));low=ee.Number(ee.Algorithms.If(reaches,low,middle))
+            middle=(low+high)/2
+            a=core.buffer(middle,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).intersection(rural_geometry,1,local).area(1,local).getInfo()
+            if a>=target:high=middle
+            else:low=middle
         rural=core.buffer(high,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).intersection(rural_geometry,1,local)
         raw=ee.Dictionary({'urban':core.transform('EPSG:4326',1),'rural':rural.transform('EPSG:4326',1),'urban_area_m2':target,'rural_area_m2':rural.area(1,local),'maximum_rural_area_m2':rural_geometry.area(1,local),'radius_m':high,'urban_elevation_m':core_elevation,'rural_elevation_m':elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=rural,crs=proj,maxPixels=2e7).get('elevation'),'overlap_m2':core.intersection(rural,1,local).area(1,local)}).getInfo()
         if raw['urban_area_m2']<4e6:raise HTTPException(422,'城市中心区面积不足4平方公里，当前1公里温度产品不适合计算该范围的城郊温差。')
@@ -331,4 +331,5 @@ def thermal_factors50(query):
     sources.extend([{'id':'built_surface_fraction','title':'GHSL 建成地表面积占比基线','dataset':'JRC/GHSL/P2023A/GHS_BUILT_S','year':geo['epoch'],'resolution_m':100,'url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_BUILT_S','quality':'建成面积m²除以原网格面积，再按面积聚合；使用'+str(geo['epoch'])+'年基线，未使用2025/2030外推'},
                     {'id':'population_density_km2','title':'GHSL 估算人口密度背景','dataset':'JRC/GHSL/P2023A/GHS_POP','year':geo['epoch'],'resolution_m':100,'url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_POP','quality':'原网格人数除以原网格面积，转为人/km²后面积加权聚合；'+str(geo['epoch'])+'年估算基线，不将抽样密度相加为总人数'}])
     return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision','bounds','reference_mode')},'operation':'thermal_factors50','status':'ready','source_mode':'live','rows':rows,'features':available,'sample_count':len(rows),'sampling':{'seed':5011,'maximum':2400,'grid':'MOD11A1 original projection and transform','resampling':'各细网格因子按面积平均到MODIS温度原生网格；温度不重采样','missing':'缺测保留；模型仅使用其所需因子共同有效样本','landcover_year':landyear,'days':days},'sources':sources,'elapsed_seconds':round(time.monotonic()-began,3)}
+
 

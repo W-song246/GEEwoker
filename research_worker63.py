@@ -207,17 +207,25 @@ def heat50_layer63(query,download_map):
         if factor not in ('suhi_c','lst_c','ndvi','ndbi','mndwi'):raise HTTPException(422,'该因子使用对应专题的原始数据产品。')
         d,bands,scope,projection,dates=_landsat63(query);sources=[{'id':factor,'title':'Landsat 8/9 同景质量筛选专题','dataset':'LANDSAT/LC08/C02/T1_L2 + LC09','resolution_m':100 if factor in ('lst_c','suhi_c') else 30,'unit':UNITS63.get(factor,'MNDWI'),'url':'https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC09_C02_T1_L2','quality':'白天过境；温度原始热红外100m、产品30m，计算使用100m网格；逐景减同景郊区均温后聚合'}]
     else:
-        d=_heat_envelope50(query,'heat50_layer63');feature,_=city.city_boundary(query.city,query.district);scope=ee.Geometry(feature['geometry'])
+        feature,filename=city.city_boundary(query.city,query.district);scope=ee.Geometry(feature['geometry'])
+        if factor in ('suhi_c','lst_c'):d=_heat_envelope50(query,'heat50_layer63')
+        else:
+            city.validate_period(query)
+            d={**temperature.metadata(query,'heat50_layer63'),'boundary_revision':n.BOUNDARY_REVISION,'boundary_code':str(feature['properties']['adcode']),'boundary_geometry_sha256':hashlib.sha256(json.dumps(feature['geometry'],sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()).hexdigest(),'method_revision':'native-factor-display63-v5','reference':{'epoch':min(2020,max(1975,query.start.year//5*5))}}
         bands,sources,dates,background=_native_view63(query,factor,d,scope);projection=bands.projection()
     image=bands.select(factor).clip(scope).rename('value')
     if factor not in ('suhi_c','lst_c'):projection=bands.select(factor).projection()
     distribution=image.reduceRegion(reducer=ee.Reducer.percentile([2,50,98]).combine(ee.Reducer.minMax(),sharedInputs=True).combine(ee.Reducer.count(),sharedInputs=True),geometry=scope,crs=projection,maxPixels=3e7,tileScale=4).getInfo()
     if not distribution.get('value_count'):raise HTTPException(422,'所选因子在当前研究范围没有有效像元。')
     low=distribution.get('value_p2');high=distribution.get('value_p98')
-    if display=='fixed':low,high=FIXED63.get(factor,[-1,1])
+    categorical=factor in ('tree_fraction','built_fraction','water_fraction')
+    if categorical:low,high=0,1
+    elif display=='fixed':low,high=FIXED63.get(factor,[-1,1])
     elif factor=='suhi_c':high=max(abs(low),abs(high),.1);low=-high
-    elif high-low<1e-8:low-=.01;high+=.01
+    elif high-low<1e-8:
+        low-=.01;high+=.01
+        if factor in ('built_surface_fraction','building_height_m','population_density_km2','gdp_density_ppp_km2','slope_deg','albedo'):low=max(0,low)
     palette=PALETTES63.get(factor,['2455a4','f7f7e9','308b76']);png=download_map(image,scope,palette=palette,minimum=low,maximum=high,white_background=False)
     coords=scope.bounds(1).coordinates().getInfo()[0];bounds=[[min(x[1] for x in coords),min(x[0] for x in coords)],[max(x[1] for x in coords),max(x[0] for x in coords)]]
     source_id='landcover' if factor in ('tree_fraction','built_fraction','water_fraction') else 'terrain' if factor in ('elevation_m','slope_deg') else 'lst_c' if factor=='suhi_c' else factor
-    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision')},'operation':'heat50_layer63','source_mode':'live','status':'ready','map_png_base64':png,'bounds':bounds,'factor':factor,'product':product,'background':background,'thermal_period':getattr(query,'thermal_period','day'),'display':display,'dates':dates,'sources':sources,'distribution':distribution,'map_scale':{'minimum':low,'maximum':high,'unit':UNITS63.get(factor,'MNDWI'),'palette':palette,'mode':display,'rule':'统一色标' if display=='fixed' else '本区有效像元2—98百分位显示增强；温差以0为中心，超出显示范围饱和着色，原始数值保留'},'elapsed_seconds':round(time.monotonic()-began,3)}
+    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision')},'operation':'heat50_layer63','source_mode':'live','status':'ready','map_png_base64':png,'bounds':bounds,'factor':factor,'product':product,'background':background,'thermal_period':getattr(query,'thermal_period','day'),'display':display,'dates':dates,'sources':sources,'distribution':distribution,'map_scale':{'minimum':low,'maximum':high,'unit':UNITS63.get(factor,'MNDWI'),'palette':palette,'mode':display,'rule':'统一色标' if display=='fixed' else ('原始分类值0与1；不进行连续值插值' if categorical else '本区有效像元2—98百分位显示增强；'+('热岛温差以0为中心；' if factor=='suhi_c' else '')+'超出显示范围饱和着色，原始数值保留')},'elapsed_seconds':round(time.monotonic()-began,3)}
