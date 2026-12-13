@@ -58,6 +58,9 @@ HEAT_REVISION49='ghsl-centre-rural-equal-area-terrain-native-v3'
 HEAT_SMOD49='JRC/GHSL/P2023A/GHS_SMOD_V2-0'
 _heat_geometries49={};_heat_geometry_lock49=threading.RLock()
 
+from shapely.geometry import shape as _shape63,mapping as _mapping63
+from shapely import make_valid as _valid63
+
 def _geometry_info63(value,stage):
     try:return value.getInfo()
     except Exception as error:
@@ -99,14 +102,19 @@ def _heat_geometry49(query,feature):
         eligible=smod.gte(11).And(smod.lte(13)).And(elevation.subtract(core_elevation).abs().lte(100)).And(slope.lte(5))
         rural_geometry=ee.Geometry(_geometry_info63(vectors(eligible,core.buffer(50000,ee.ErrorMargin(1,'projected'),local)).map(lambda f:f.setGeometry(f.geometry().transform(local,1))).geometry(1).difference(core,1,local),'筛选乡村地形'))
         # Each iteration reuses vector geometry. No raster coarsening or bestEffort.
+        core_shape=_valid63(_shape63(_geometry_info63(core,'整理城区边界')))
+        rural_shape=_valid63(_shape63(_geometry_info63(rural_geometry,'整理乡村边界'))).difference(core_shape)
+        if abs(core_shape.area-target)/max(target,1)>.0001:raise HTTPException(422,'城区投影面积校验未通过，停止城郊计算。')
         low=0.;high=50000.
         for _ in range(15):
             middle=(low+high)/2
-            a=_geometry_info63(core.buffer(middle,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).intersection(rural_geometry,1,local).area(1,local),'匹配等面积范围')
+            candidate=core_shape.buffer(middle,quad_segs=128).difference(core_shape).intersection(rural_shape)
+            a=candidate.area
             if a>=target:high=middle
             else:low=middle
-        rural=core.buffer(high,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).intersection(rural_geometry,1,local)
-        raw=_geometry_info63(ee.Dictionary({'urban':core.transform('EPSG:4326',1),'rural':rural.transform('EPSG:4326',1),'urban_area_m2':target,'rural_area_m2':rural.area(1,local),'maximum_rural_area_m2':rural_geometry.area(1,local),'radius_m':high,'urban_elevation_m':core_elevation,'rural_elevation_m':elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=rural,crs=proj,maxPixels=2e7).get('elevation'),'overlap_m2':core.intersection(rural,1,local).area(1,local)}),'最终面积复核')
+        selected=core_shape.buffer(high,quad_segs=128).difference(core_shape).intersection(rural_shape)
+        rural=ee.Geometry(_mapping63(selected),proj=local,geodesic=False)
+        raw=_geometry_info63(ee.Dictionary({'urban':core.transform('EPSG:4326',1),'rural':rural.transform('EPSG:4326',1),'urban_area_m2':target,'rural_area_m2':selected.area,'maximum_rural_area_m2':rural_shape.area,'radius_m':high,'urban_elevation_m':core_elevation,'rural_elevation_m':elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=rural,crs=proj,maxPixels=2e7,tileScale=16).get('elevation'),'overlap_m2':core_shape.intersection(selected).area}),'最终面积复核')
         if raw['urban_area_m2']<4e6:raise HTTPException(422,'城市中心区面积不足4平方公里，当前1公里温度产品不适合计算该范围的城郊温差。')
         ratio=raw['rural_area_m2']/raw['urban_area_m2']
         if abs(ratio-1)>.02 or raw['overlap_m2']>max(100,raw['urban_area_m2']*.0001):raise HTTPException(422,'城郊划分校验未通过：面积比 '+str(round(ratio,5))+'，交叠 '+str(round(raw['overlap_m2']))+'平方米；50公里内可用乡村 '+str(round(raw['maximum_rural_area_m2']/1e6,2))+'平方公里。')
