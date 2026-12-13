@@ -86,7 +86,7 @@ class QueryJobs:
     @staticmethod
     def identity(operation,query):
         raw=query.model_dump(mode='json') if hasattr(query,'model_dump') else query
-        return hashlib.sha256(json.dumps(['explorer-jobs-v2',BOUNDARY_REVISION,'approved-reference-20261130',operation,raw]+(['heat-research63-layer-v5'] if operation=='heat50_layer63' else ['heat-research63-v3'] if operation=='heat50_factors63' else ['factor-grid50-v2'] if operation=='thermal_factors50' else ['thermal-workbench50-v2'] if operation.startswith('heat50_') else [])+(['heat49-planar-v3'] if operation=='heat_island' else [])+(['overview-night-v3-district'] if operation=='overview' else []),sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(json.dumps(['explorer-jobs-v2',BOUNDARY_REVISION,'approved-reference-20261130',operation,raw]+(['heat-research63-layer-v6'] if operation=='heat50_layer63' else ['heat-research63-v3'] if operation=='heat50_factors63' else ['factor-grid50-v2'] if operation=='thermal_factors50' else ['thermal-workbench50-v2'] if operation.startswith('heat50_') else [])+(['heat49-planar-v3'] if operation=='heat_island' else [])+(['overview-night-v3-district'] if operation=='overview' else []),sort_keys=True).encode()).hexdigest()
     def read(self,key):
         try:
             saved=json.loads((self.root/(key+'.json')).read_text(encoding='utf-8'))
@@ -132,7 +132,7 @@ class QueryJobs:
                     except Exception as error:
                         detail=getattr(error,'detail',{})
                         reason=str(detail.get('message','') if isinstance(detail,dict) else detail).lower()
-                        retryable=getattr(error,'status_code',0) in (429,503) or any(s in reason for s in ('429','too many concurrent','temporarily','503','timed out','timeout','connection reset','deadline exceeded'))
+                        retryable=getattr(error,'status_code',0) in (429,503) or any(s in reason for s in ('429','too many concurrent','temporarily','503','timed out','timeout','connection reset','deadline exceeded','internal error','内部暂时错误'))
                         if not retryable or attempt==2:raise
                         with self.lock:self.entries[key]={'status':'retrying','job_id':key,'retry_after':1}
                         if self.stop.wait(2*(attempt+1)):raise RuntimeError('Worker stopping')
@@ -167,7 +167,7 @@ class QueryJobs:
         with self.lock:return bool(self.active or self.queue.qsize() or self.supplement_queue.qsize() or time.monotonic()-self.last_interactive<10)
 
     def health(self):
-        with self.lock:return {'revision':5,'research_workbench_api':'heat-research63-v6','thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
+        with self.lock:return {'revision':5,'research_workbench_api':'heat-research63-v7','thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):

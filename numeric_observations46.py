@@ -61,7 +61,7 @@ _heat_geometries49={};_heat_geometry_lock49=threading.RLock()
 def _geometry_info63(value,stage):
     try:return value.getInfo()
     except Exception as error:
-        reason='卫星计算内存上限' if 'memory limit' in str(error).lower() else '卫星计算暂未完成'
+        reason='卫星计算内存上限' if 'memory limit' in str(error).lower() else '卫星计算内部暂时错误' if 'internal error' in str(error).lower() else '卫星计算暂未完成'
         raise HTTPException(422,'城郊边界'+stage+'：'+reason+'，可稍后重试。') from error
 
 def _heat_geometry49(query,feature):
@@ -82,16 +82,16 @@ def _heat_geometry49(query,feature):
         def vectors(mask,area):
             return mask.selfMask().toInt().reduceToVectors(reducer=ee.Reducer.countEvery(),geometry=area,crs=proj,geometryType='polygon',geometryInNativeProjection=True,eightConnected=True,bestEffort=False,maxPixels=2e7,tileScale=16)
         centres=vectors(smod.eq(30),scope).map(lambda f:f.set('area49',f.geometry().area(30))).sort('area49',False)
-        first=_geometry_info63(ee.Dictionary({'feature':ee.Algorithms.If(centres.size().gt(0),centres.first(),None)}),'识别城区')['feature']
+        first=_geometry_info63(centres.first(),'识别城区')
         if first is None:raise HTTPException(422,'所选范围没有GHSL城市中心区，保留温度与植被结果；可选择所属城市查看城郊温差。')
         def points(v):
             if isinstance(v,list) and len(v)>=2 and isinstance(v[0],(int,float)):yield v
             elif isinstance(v,list):
                 for item in v:yield from points(item)
-        longitudes=[ee.Geometry(first['geometry']).centroid(1).transform('EPSG:4326',1).coordinates().getInfo()[0]]
+        longitudes=[_geometry_info63(ee.Geometry(first['geometry']).centroid(1).transform('EPSG:4326',1).coordinates(),'城区位置与面积')[0]]
         zone=max(1,min(60,int(((min(longitudes)+max(longitudes))/2+180)//6)+1))
         local=ee.Projection('EPSG:'+str(32600+zone))
-        core=ee.Geometry(ee.Geometry(first['geometry']).transform(local,1).getInfo());target=core.area(1,local).getInfo()
+        core=ee.Geometry(_geometry_info63(ee.Geometry(first['geometry']).transform(local,1),'城区位置与面积'));target=_geometry_info63(core.area(1,local),'城区位置与面积')
         dem=ee.Image('USGS/SRTMGL1_003').select('elevation')
         elevation=dem.reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096)
         slope=ee.Terrain.slope(dem).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096)
@@ -102,11 +102,11 @@ def _heat_geometry49(query,feature):
         low=0.;high=50000.
         for _ in range(15):
             middle=(low+high)/2
-            a=core.buffer(middle,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).intersection(rural_geometry,1,local).area(1,local).getInfo()
+            a=_geometry_info63(core.buffer(middle,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).intersection(rural_geometry,1,local).area(1,local),'匹配等面积范围')
             if a>=target:high=middle
             else:low=middle
         rural=core.buffer(high,ee.ErrorMargin(1,'projected'),local).difference(core,1,local).intersection(rural_geometry,1,local)
-        raw=ee.Dictionary({'urban':core.transform('EPSG:4326',1),'rural':rural.transform('EPSG:4326',1),'urban_area_m2':target,'rural_area_m2':rural.area(1,local),'maximum_rural_area_m2':rural_geometry.area(1,local),'radius_m':high,'urban_elevation_m':core_elevation,'rural_elevation_m':elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=rural,crs=proj,maxPixels=2e7).get('elevation'),'overlap_m2':core.intersection(rural,1,local).area(1,local)}).getInfo()
+        raw=_geometry_info63(ee.Dictionary({'urban':core.transform('EPSG:4326',1),'rural':rural.transform('EPSG:4326',1),'urban_area_m2':target,'rural_area_m2':rural.area(1,local),'maximum_rural_area_m2':rural_geometry.area(1,local),'radius_m':high,'urban_elevation_m':core_elevation,'rural_elevation_m':elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=rural,crs=proj,maxPixels=2e7).get('elevation'),'overlap_m2':core.intersection(rural,1,local).area(1,local)}),'最终面积复核')
         if raw['urban_area_m2']<4e6:raise HTTPException(422,'城市中心区面积不足4平方公里，当前1公里温度产品不适合计算该范围的城郊温差。')
         ratio=raw['rural_area_m2']/raw['urban_area_m2']
         if abs(ratio-1)>.02 or raw['overlap_m2']>max(100,raw['urban_area_m2']*.0001):raise HTTPException(422,'城郊划分校验未通过：面积比 '+str(round(ratio,5))+'，交叠 '+str(round(raw['overlap_m2']))+'平方米；50公里内可用乡村 '+str(round(raw['maximum_rural_area_m2']/1e6,2))+'平方公里。')

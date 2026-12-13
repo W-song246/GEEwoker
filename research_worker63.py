@@ -211,7 +211,7 @@ def heat50_layer63(query,download_map):
         if factor in ('suhi_c','lst_c'):d=_heat_envelope50(query,'heat50_layer63')
         else:
             city.validate_period(query)
-            d={**temperature.metadata(query,'heat50_layer63'),'boundary_revision':n.BOUNDARY_REVISION,'boundary_code':str(feature['properties']['adcode']),'boundary_geometry_sha256':hashlib.sha256(json.dumps(feature['geometry'],sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()).hexdigest(),'method_revision':'native-factor-display63-v5','reference':{'epoch':min(2020,max(1975,query.start.year//5*5))}}
+            d={**temperature.metadata(query,'heat50_layer63'),'boundary_revision':n.BOUNDARY_REVISION,'boundary_code':str(feature['properties']['adcode']),'boundary_geometry_sha256':hashlib.sha256(json.dumps(feature['geometry'],sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()).hexdigest(),'method_revision':n.RING_HEAT50 if getattr(query,'reference','matched')=='ring' else n.HEAT_REVISION49,'display_method_revision':'native-factor-display63-v5','reference':{'epoch':min(2020,max(1975,query.start.year//5*5))}}
         bands,sources,dates,background=_native_view63(query,factor,d,scope);projection=bands.projection()
     image=bands.select(factor).clip(scope).rename('value')
     if factor not in ('suhi_c','lst_c'):projection=bands.select(factor).projection()
