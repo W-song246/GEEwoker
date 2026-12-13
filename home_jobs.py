@@ -167,7 +167,7 @@ class QueryJobs:
         with self.lock:return bool(self.active or self.queue.qsize() or self.supplement_queue.qsize() or time.monotonic()-self.last_interactive<10)
 
     def health(self):
-        with self.lock:return {'revision':5,'research_workbench_api':'heat-research63-v5','thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
+        with self.lock:return {'revision':5,'research_workbench_api':'heat-research63-v6','thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):

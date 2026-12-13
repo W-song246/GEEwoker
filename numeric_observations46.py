@@ -58,6 +58,12 @@ HEAT_REVISION49='ghsl-centre-rural-equal-area-terrain-native-v3'
 HEAT_SMOD49='JRC/GHSL/P2023A/GHS_SMOD_V2-0'
 _heat_geometries49={};_heat_geometry_lock49=threading.RLock()
 
+def _geometry_info63(value,stage):
+    try:return value.getInfo()
+    except Exception as error:
+        reason='卫星计算内存上限' if 'memory limit' in str(error).lower() else '卫星计算暂未完成'
+        raise HTTPException(422,'城郊边界'+stage+'：'+reason+'，可稍后重试。') from error
+
 def _heat_geometry49(query,feature):
     epoch=min(2020,max(1975,(query.start.year//5)*5))
     code=str(feature['properties']['adcode'])
@@ -74,9 +80,9 @@ def _heat_geometry49(query,feature):
         except (OSError,ValueError):pass
         scope=ee.Geometry(feature['geometry']);smod=ee.Image(HEAT_SMOD49+'/'+str(epoch)).select('smod_code');proj=smod.projection()
         def vectors(mask,area):
-            return mask.selfMask().toInt().reduceToVectors(reducer=ee.Reducer.countEvery(),geometry=area,crs=proj,geometryType='polygon',geometryInNativeProjection=True,eightConnected=True,bestEffort=False,maxPixels=2e7,tileScale=4)
+            return mask.selfMask().toInt().reduceToVectors(reducer=ee.Reducer.countEvery(),geometry=area,crs=proj,geometryType='polygon',geometryInNativeProjection=True,eightConnected=True,bestEffort=False,maxPixels=2e7,tileScale=16)
         centres=vectors(smod.eq(30),scope).map(lambda f:f.set('area49',f.geometry().area(30))).sort('area49',False)
-        first=ee.Dictionary({'feature':ee.Algorithms.If(centres.size().gt(0),centres.first(),None)}).getInfo()['feature']
+        first=_geometry_info63(ee.Dictionary({'feature':ee.Algorithms.If(centres.size().gt(0),centres.first(),None)}),'识别城区')['feature']
         if first is None:raise HTTPException(422,'所选范围没有GHSL城市中心区，保留温度与植被结果；可选择所属城市查看城郊温差。')
         def points(v):
             if isinstance(v,list) and len(v)>=2 and isinstance(v[0],(int,float)):yield v
@@ -87,11 +93,11 @@ def _heat_geometry49(query,feature):
         local=ee.Projection('EPSG:'+str(32600+zone))
         core=ee.Geometry(ee.Geometry(first['geometry']).transform(local,1).getInfo());target=core.area(1,local).getInfo()
         dem=ee.Image('USGS/SRTMGL1_003').select('elevation')
-        elevation=dem.reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(proj)
-        slope=ee.Terrain.slope(dem).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(proj)
-        core_elevation=ee.Number(elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=core,crs=proj,maxPixels=2e7,tileScale=4).get('elevation').getInfo())
+        elevation=dem.reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096)
+        slope=ee.Terrain.slope(dem).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096)
+        core_elevation=ee.Number(_geometry_info63(elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=core,crs=proj,maxPixels=2e7,tileScale=16).get('elevation'),'城区地形统计'))
         eligible=smod.gte(11).And(smod.lte(13)).And(elevation.subtract(core_elevation).abs().lte(100)).And(slope.lte(5))
-        rural_geometry=ee.Geometry(vectors(eligible,core.buffer(50000,ee.ErrorMargin(1,'projected'),local)).map(lambda f:f.setGeometry(f.geometry().transform(local,1))).geometry(1).difference(core,1,local).getInfo())
+        rural_geometry=ee.Geometry(_geometry_info63(vectors(eligible,core.buffer(50000,ee.ErrorMargin(1,'projected'),local)).map(lambda f:f.setGeometry(f.geometry().transform(local,1))).geometry(1).difference(core,1,local),'筛选乡村地形'))
         # Each iteration reuses vector geometry. No raster coarsening or bestEffort.
         low=0.;high=50000.
         for _ in range(15):
