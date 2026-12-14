@@ -669,3 +669,7 @@ register_street_tiles(app, check_token)
 from ndvi_audit37 import register_ndvi_audit
 register_ndvi_audit(app,run_gee,lambda:gee_connection,safe_error_message)
 
+
+# Private routes and outbound reservations; no change to GEE science or credentials.
+from traffic_guard67 import install_traffic_guard67
+install_traffic_guard67(app)
