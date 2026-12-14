@@ -66,7 +66,10 @@ class QueryJobs:
         # Reuse the exact existing temperature / 250 m vegetation / paired-grid
         # statistics and palette metadata. No resampling or substitute values.
         from temperature_explorer_api import cached
-        if operation in ('heat50_factors63','heat50_layer63'):
+        if operation=='national_heat67':
+            import national_heat67
+            result=self.run_gee(lambda:national_heat67.job(query))
+        elif operation in ('heat50_factors63','heat50_layer63'):
             import research_worker63
             result=self.run_gee(lambda:getattr(research_worker63,operation)(query,self.download_map))
         elif operation.startswith('heat50_') or operation=='thermal_factors50':
@@ -108,7 +111,7 @@ class QueryJobs:
             if self.queue.qsize()+self.supplement_queue.qsize()>=64:return {'status':'busy','retry_after':2}
             self.last_interactive=time.monotonic()
             self.entries[key]={'status':'queued','job_id':key,'retry_after':.6}
-            work_queue=self.supplement_queue if operation in ('relationship','overview','heat_island','heat50_geometry','heat50_statistics','heat50_image','thermal_factors50','heat50_factors63','heat50_layer63') else self.queue
+            work_queue=self.supplement_queue if operation in ('relationship','overview','heat_island','heat50_geometry','heat50_statistics','heat50_image','thermal_factors50','heat50_factors63','heat50_layer63','national_heat67') else self.queue
             work_queue.put_nowait((key,operation,query))
             if not self.thread or not self.thread.is_alive():
                 threads=[threading.Thread(target=self.work,args=(self.queue,),name='interactive-gee-jobs-'+str(i),daemon=True) for i in range(2)]
@@ -127,7 +130,7 @@ class QueryJobs:
                 with self.lock:self.entries[key]={'status':'running','job_id':key,'retry_after':.6}
                 for attempt in range(3):
                     try:
-                        with gee_priority(3 if operation=='overview' else 10 if operation in ('relationship','heat_island','heat50_geometry','heat50_statistics','heat50_image','thermal_factors50','heat50_factors63','heat50_layer63') else 0):result=self.compute(operation,query)
+                        with gee_priority(3 if operation=='overview' else 10 if operation in ('relationship','heat_island','heat50_geometry','heat50_statistics','heat50_image','thermal_factors50','heat50_factors63','heat50_layer63','national_heat67') else 0):result=self.compute(operation,query)
                         break
                     except Exception as error:
                         detail=getattr(error,'detail',{})
@@ -167,7 +170,7 @@ class QueryJobs:
         with self.lock:return bool(self.active or self.queue.qsize() or self.supplement_queue.qsize() or time.monotonic()-self.last_interactive<10)
 
     def health(self):
-        with self.lock:return {'revision':5,'research_workbench_api':'heat-research63-v8','thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
+        with self.lock:return {'revision':5,'research_workbench_api':'heat-research67-v1','thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):
@@ -191,7 +194,7 @@ def register_query_jobs(app,check_token,run_gee,download_map):
         return heat50_restore_reference(query,body.get('reference',{}))
     @app.post('/research2/explorer/jobs/{operation}',dependencies=[Depends(check_token)])
     def submit(operation:str,body:dict):
-        models={'heat50_factors63':ResearchQuery63,'heat50_layer63':ResearchQuery63,'heat50_geometry':HeatQuery50,'heat50_statistics':HeatQuery50,'heat50_image':HeatQuery50,'thermal_factors50':HeatQuery50,'overview':ExplorerQuery,'region':ExplorerQuery,'observations':ExplorerQuery,'heat_island':ExplorerQuery,'point':PointQuery,'history':ExplorerQuery,'relationship':RelationshipQuery}
+        models={'national_heat67':ExplorerQuery,'heat50_factors63':ResearchQuery63,'heat50_layer63':ResearchQuery63,'heat50_geometry':HeatQuery50,'heat50_statistics':HeatQuery50,'heat50_image':HeatQuery50,'thermal_factors50':HeatQuery50,'overview':ExplorerQuery,'region':ExplorerQuery,'observations':ExplorerQuery,'heat_island':ExplorerQuery,'point':PointQuery,'history':ExplorerQuery,'relationship':RelationshipQuery}
         if operation not in models:raise HTTPException(404,'Unknown operation')
         try:query=models[operation].model_validate(body)
         except ValidationError:raise HTTPException(422,'Invalid query parameters') from None
@@ -470,5 +473,7 @@ def register_place_search49(app,check_token):
                 data={'features':data['features'][:8]}
                 tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps({'expires':time.time()+604800,'data':data},ensure_ascii=False),encoding='utf-8');os.replace(tmp,path);return data
             except (requests.RequestException,ValueError):raise HTTPException(502,'地点搜索线路暂不可用。') from None
+
+
 
 
