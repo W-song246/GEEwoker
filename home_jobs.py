@@ -373,11 +373,14 @@ class HomeJobs:
                 'thread_alive':bool(self.thread and self.thread.is_alive())}
 
     def start_default(self):
-        if os.getenv('MELON_HOME_PRECOMPUTE','1')=='0' or not self.boundary_path.is_file():return
-        # Prepare visible defaults in one bounded lane before any yearly/history work.
+        if os.getenv('MELON_HOME_PRECOMPUTE','0')=='0' or not self.boundary_path.is_file():return
+        # Opt-in only. Free instances lose /tmp caches on restart; automatically
+        # rebuilding 2015-2026 across 441 national jobs wastes outbound bandwidth.
+        # Completed public snapshots remain cached on the platform server.
+        # Explicit user queries continue through the normal request queue.
         for operation,metric in [('map','temperature'),('map','ndvi'),('monthly','temperature')]:
             self.get(self.national(operation,2025,7,metric),priority=30)
-        if os.getenv('MELON_HOME_WARM_HISTORY','1')!='0':
+        if os.getenv('MELON_HOME_WARM_HISTORY','0')!='0':
             threading.Thread(target=self.precompute_history,name='national-history-2015-2026',daemon=True).start()
 
     def precompute_history(self):
