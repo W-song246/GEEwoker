@@ -41,8 +41,8 @@ class CityQuery(CityName):
 def validate_period(query):
     if query.start < date(2000, 2, 24) or query.end < query.start:
         raise HTTPException(422, detail="请选择 2000-02-24 之后、起止顺序正确的日期。")
-    if (query.end - query.start).days > 92:
-        raise HTTPException(422, detail="一次最多查询 93 天。")
+    # Long seasonal and multi-month research ranges are valid.
+    # The background job API handles the work outside the HTTP request.
     if query.start > datetime.now(timezone.utc).date():
         raise HTTPException(422, detail="不能查询尚未发生的日期。")
 
