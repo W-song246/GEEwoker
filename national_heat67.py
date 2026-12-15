@@ -32,8 +32,9 @@ def prepare_scopes(folder):
    p=f['properties'];features.append({'type':'Feature','properties':{'code':str(p.get('adcode') or p.get('code')),'name':p.get('name',pc),'province':pc,'region':region},'geometry':mapping(shape(f['geometry']).simplify(COMPUTE_TOLERANCE,preserve_topology=True))})
  (folder/'scopes67.json').write_text(json.dumps({'type':'FeatureCollection','features':features},ensure_ascii=False,separators=(',',':')),'utf8')
 
-def calculate(year,month,folder,progress=print):
+def calculate(year,month,folder,progress=print,request=None,only_provinces=None):
  import ee
+ request=request or (lambda fn:fn())
  folder=Path(folder);folder.mkdir(exist_ok=True,parents=True)
  if not (folder/'scopes70.json').is_file():
   prepare_scopes(folder);(folder/'scopes67.json').replace(folder/'scopes70.json')
@@ -49,16 +50,6 @@ def calculate(year,month,folder,progress=print):
  # leaves the mask operation requesting oversized 30m intermediates.
  dem=ee.Image('USGS/SRTMGL1_003').select('elevation').reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(projection)
  slope=ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(projection)
- # Native-grid DEM controls the rural reference, not the raster's colours.
- # Materialize the 375 scalar urban heights first. Nesting a national
- # reduceRegions inside reduceToImage inside another reduceRegions forces
- # Earth Engine to request an oversized intermediate reprojection.
- progress('计算各行政单元城区平均高程')
- height_rows=dem.updateMask(urban).reduceRegions(collection=fc,reducer=ee.Reducer.mean(),crs=projection,tileScale=8).map(lambda f:f.setGeometry(None)).getInfo()
- height_features=[ee.Feature(ee.Geometry(geometries[f['properties']['code']]),{'mean':f['properties']['mean']}) for f in height_rows['features'] if f['properties'].get('mean') is not None]
- progress('城区平均高程已完成：'+str(len(height_features))+'个单元')
- matched=ee.FeatureCollection(height_features);urban_height=matched.reduceToImage(['mean'],ee.Reducer.first()).setDefaultProjection(projection)
- rural=rural.And(dem.subtract(urban_height).abs().lte(100)).And(slope.lte(5))
  def prepare(im):
   bands=[]
   for part,band,qa in [('day','LST_Day_1km','QC_Day'),('night','LST_Night_1km','QC_Night')]:
@@ -66,25 +57,23 @@ def calculate(year,month,folder,progress=print):
    bands.append(im.select(band).multiply(.02).subtract(273.15).updateMask(good).rename(part))
   return bands[0].addBands(bands[1]).copyProperties(im,['system:time_start'])
  source=ee.ImageCollection('MODIS/061/MOD11A1').filterDate(first.isoformat(),(last+timedelta(days=1)).isoformat()).map(prepare)
- progress('全国月合成与地形匹配乡村参考计算')
+ progress('准备全国月合成；按省计算地形匹配乡村参考')
  composite=source.mean().setDefaultProjection(projection).updateMask(source.count().gte(math.ceil(days*.2)))
- area=ee.Image.pixelArea();stack=area.updateMask(urban).rename('urban_total').addBands(area.updateMask(rural).rename('rural_total'))
- for part in ['day','night']:
-  image=composite.select(part)
-  for label,mask in [('urban',urban),('rural',rural)]:
-   valid=area.updateMask(mask).updateMask(image.mask())
-   stack=stack.addBands(valid.rename(part+'_'+label+'_area')).addBands(image.multiply(valid).rename(part+'_'+label+'_sum'))
- # Only numbers return to the small Worker; the original computation geometry
- # is already held locally and need not be returned by Earth Engine again.
- raw_stats=stack.reduceRegions(collection=fc,reducer=ee.Reducer.sum(),crs=projection,tileScale=8).map(lambda f:f.setGeometry(None)).getInfo()
+ from atlas_batches76 import all_statistics
+ active=raw['features']
+ if only_provinces is not None:
+  active=[f for f in active if f['properties']['province'] in only_provinces]
+  if not active:raise ValueError('No matching provinces for precomputation')
+ raw_stats=all_statistics(active,projection,urban,rural,dem,slope,composite,folder,epoch,year,month,progress,request)
+ if only_provinces is not None:return raw_stats
  cities=[];refs=[]
- for feature in raw_stats['features']:
-  p=feature['properties'];code=p['code'];item={**props[code]}
+ for p in raw_stats:
+  code=p['code'];item={**props[code]}
   reference={}
   for part in ['day','night']:
    ua=p.get(part+'_urban_area') or 0;ra=p.get(part+'_rural_area') or 0;ut=p.get('urban_total') or 0;rt=p.get('rural_total') or 0
    ok=ua>=5e6 and ra>=5e6 and ua>=ut*.2 and ra>=rt*.2
-   u=p.get(part+'_urban_sum',0)/ua if ua else None;r=p.get(part+'_rural_sum',0)/ra if ra else None
+   u=(p.get(part+'_urban_sum') or 0)/ua if ua else None;r=(p.get(part+'_rural_sum') or 0)/ra if ra else None
    item[part]={'uhi_c':u-r if ok else None,'urban_c':u if ok else None,'rural_c':r if ok else None,'urban_area_km2':ua/1e6,'rural_area_km2':ra/1e6,'urban_coverage':ua/ut if ut else 0,'rural_coverage':ra/rt if rt else 0,'status':'ready' if ok else 'unavailable'}
    if ok:reference[part]=r
   cities.append(item)
@@ -93,7 +82,7 @@ def calculate(year,month,folder,progress=print):
  ref_fc=ee.FeatureCollection(refs);images={}
  output={
   'revision':REVISION,'source_mode':'live','status':'ready','year':year,'month':month,'start':first.isoformat(),'end':last.isoformat(),'code':'100000','bounds':[[s,w],[n,e]],'cities':cities,'total_units':len(cities),'regions':REGIONS,
-  'method':{'title':'月合成城市—乡村地表温差','formula':'SUHI = Turban,monthly − Trural,monthly','urban':'GHSL SMOD=30；行政范围内全部城市中心网格','rural':'同一行政范围内GHSL=11—13；与城区平均高程差≤100m，坡度≤5°','quality':'MOD11A1 mandatory QA=0，LST误差等级≤2K；每网格当月至少20%有效日期；城乡均至少5km²、有效面积至少20%','aggregation':'城市指标为全部城区有效面积加权均温减乡村有效面积加权均温；七区按城市等权汇总并保留城市分布；栅格为各像元相对本行政区乡村均温的温差','resolution_m':1000,'compute_geometry_tolerance_degrees':COMPUTE_TOLERANCE,'ghsl_epoch':epoch,'temporal_support':'质量筛选后的月合成，非逐日同日城郊配对；详细地区研究采用同日配对方法'},
+  'method':{'title':'月合成城市—乡村地表温差','formula':'SUHI = Turban,monthly − Trural,monthly','urban':'GHSL SMOD=30；行政范围内全部城市中心网格','rural':'同一行政范围内GHSL=11—13；与城区平均高程差≤100m，坡度≤5°','quality':'MOD11A1 mandatory QA=0，LST误差等级≤2K；每网格当月至少20%有效日期；城乡均至少5km²、有效面积至少20%','aggregation':'城市指标为全部城区有效面积加权均温减乡村有效面积加权均温；七区按城市等权汇总并保留城市分布；栅格为各像元相对本行政区乡村均温的温差','resolution_m':1000,'compute_geometry_tolerance_degrees':COMPUTE_TOLERANCE,'ghsl_epoch':epoch,'computation':'分省归约；高程与月统计分别校验、断点缓存；统一生成全国栅格','temporal_support':'质量筛选后的月合成，非逐日同日城郊配对；详细地区研究采用同日配对方法'},
   'sources':[{'name':'NASA MOD11A1 V6.1','url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'},{'name':'JRC GHSL SMOD V2.0','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_SMOD_V2-0'},{'name':'SRTM高程','url':'https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003'}],
   'map_scale':{'minimum':-5,'maximum':5,'unit':'℃','palette':PALETTE,'label':'相对本行政区乡村均温的地表温差'},'created':time.time()}
  for part in ['day','night']:
@@ -104,7 +93,7 @@ def calculate(year,month,folder,progress=print):
   radius=6378137;left,right=[math.radians(v)*radius for v in [w,e]];bottom,top=[math.log(math.tan(math.pi/4+math.radians(v)/2))*radius for v in [s,n]]
   pixel=max(right-left,top-bottom)/1100;width=math.ceil((right-left)/pixel);height=math.ceil((top-bottom)/pixel)
   grid={'dimensions':{'width':width,'height':height},'affineTransform':{'scaleX':(right-left)/width,'shearX':0,'translateX':left,'shearY':0,'scaleY':-(top-bottom)/height,'translateY':top},'crsCode':'EPSG:3857'}
-  content=ee.data.computePixels({'expression':visual,'fileFormat':'PNG','grid':grid})
+  content=request(lambda:ee.data.computePixels({'expression':visual,'fileFormat':'PNG','grid':grid}))
   if not content.startswith(b'\x89PNG\r\n\x1a\n'):raise ValueError('Invalid national raster')
   name=f'{year}-{month:02}-{part}.png';(folder/name).write_bytes(content);images[part]=name
   progress(part+' 全国热岛影像完成')
@@ -112,10 +101,11 @@ def calculate(year,month,folder,progress=print):
  target=folder/f'{year}-{month:02}.json';target.write_text(json.dumps(output,ensure_ascii=False,allow_nan=False,separators=(',',':')),'utf8')
  return output
 
-def job(query,download_map=None):
+def job(query,download_map=None,run_gee=None):
  import os
  import logging,resource
  def progress(s):logging.getLogger('uvicorn.error').info('National atlas: %s; peak RSS %.1f MB',s,resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)
- folder=Path(os.getenv('MELON_ATLAS67_CACHE_DIR','/tmp/melon-atlas67'));result=calculate(query.start.year,query.start.month,folder,progress=progress)
+ if run_gee:run_gee(lambda:None)
+ folder=Path(os.getenv('MELON_ATLAS67_CACHE_DIR','/tmp/melon-atlas67'));result=calculate(query.start.year,query.start.month,folder,progress=progress,request=run_gee)
  result['image_data']={part:base64.b64encode((folder/name).read_bytes()).decode('ascii') for part,name in result['images'].items()}
  return result

@@ -58,7 +58,7 @@ class QueryJobs:
     def __init__(self,run_gee,download_map,compute=None):
         self.run_gee,self.download_map=run_gee,download_map
         self.compute=compute or self.calculate
-        self.lock=threading.RLock();self.entries={};self.queue=queue.Queue(64);self.supplement_queue=queue.Queue(64)
+        self.lock=threading.RLock();self.entries={};self.queue=queue.Queue(64);self.supplement_queue=queue.Queue(64);self.atlas_queue=queue.Queue(2)
         self.thread=None;self.active=set();self.stop=threading.Event();self.last_interactive=0
         self.root=Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))
         self.root.mkdir(parents=True,exist_ok=True)
@@ -68,7 +68,7 @@ class QueryJobs:
         from temperature_explorer_api import cached
         if operation=='national_heat67':
             import national_heat67
-            result=self.run_gee(lambda:national_heat67.job(query))
+            result=national_heat67.job(query,run_gee=self.run_gee)
         elif operation in ('heat50_factors63','heat50_layer63'):
             import research_worker63
             result=self.run_gee(lambda:getattr(research_worker63,operation)(query,self.download_map))
@@ -108,14 +108,16 @@ class QueryJobs:
         with self.lock:
             entry=self.status(key)
             if entry and (entry['status']!='failed' or entry.get('retry_at',0)>time.time()):return entry
-            if self.queue.qsize()+self.supplement_queue.qsize()>=64:return {'status':'busy','retry_after':2}
-            self.last_interactive=time.monotonic()
+            if self.queue.qsize()+self.supplement_queue.qsize()+self.atlas_queue.qsize()>=64:return {'status':'busy','retry_after':2}
+            if operation=='national_heat67' and self.atlas_queue.full():return {'status':'busy','retry_after':2}
+            if operation!='national_heat67':self.last_interactive=time.monotonic()
             self.entries[key]={'status':'queued','job_id':key,'retry_after':.6}
-            work_queue=self.supplement_queue if operation in ('relationship','overview','heat_island','heat50_geometry','heat50_statistics','heat50_image','thermal_factors50','heat50_factors63','heat50_layer63','national_heat67') else self.queue
+            work_queue=self.atlas_queue if operation=='national_heat67' else self.supplement_queue if operation in ('relationship','overview','heat_island','heat50_geometry','heat50_statistics','heat50_image','thermal_factors50','heat50_factors63','heat50_layer63') else self.queue
             work_queue.put_nowait((key,operation,query))
             if not self.thread or not self.thread.is_alive():
                 threads=[threading.Thread(target=self.work,args=(self.queue,),name='interactive-gee-jobs-'+str(i),daemon=True) for i in range(2)]
                 threads.append(threading.Thread(target=self.work,args=(self.supplement_queue,),name='supplement-gee-jobs',daemon=True))
+                threads.append(threading.Thread(target=self.work,args=(self.atlas_queue,),name='requested-atlas-jobs',daemon=True))
                 self.thread=threads[0]
                 for thread in threads:thread.start()
             return self.entries[key].copy()
@@ -170,7 +172,7 @@ class QueryJobs:
         with self.lock:return bool(self.active or self.queue.qsize() or self.supplement_queue.qsize() or time.monotonic()-self.last_interactive<10)
 
     def health(self):
-        with self.lock:return {'revision':5,'research_workbench_api':'heat-research67-v1','thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'persistent':True}
+        with self.lock:return {'revision':6,'research_workbench_api':'heat-research76-v1','thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize()+self.atlas_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'atlas_queued':self.atlas_queue.qsize(),'atlas_durable_intermediates':True,'persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):
@@ -476,6 +478,7 @@ def register_place_search49(app,check_token):
                 data={'features':data['features'][:8]}
                 tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps({'expires':time.time()+604800,'data':data},ensure_ascii=False),encoding='utf-8');os.replace(tmp,path);return data
             except (requests.RequestException,ValueError):raise HTTPException(502,'地点搜索线路暂不可用。') from None
+
 
 
 
