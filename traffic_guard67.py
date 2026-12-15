@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 
 class OutboundPaused67(ValueError):pass
 _installed=False;_local=threading.local()
+_stats_lock=threading.Lock();_stats={'checks':0,'total_seconds':0.,'maximum_seconds':0.}
 
 def reserve_outbound67(uri,body=None):
  host=(urlsplit(str(uri)).hostname or '').lower()
@@ -22,6 +23,7 @@ def reserve_outbound67(uri,body=None):
  raw=json.dumps(item,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode();sig=hmac.new(secret.encode(),raw,hashlib.sha256).hexdigest()
  endpoint=os.getenv('MELON_TRAFFIC_LEDGER_URL','http://43.142.162.48:7862/api/worker-traffic67/reserve')
  if not hasattr(_local,'session'):_local.session=requests.Session()
+ started=time.perf_counter()
  try:
   response=_local.session.post(endpoint,data=raw,headers={'Content-Type':'application/json','X-Melon-Signature':sig},timeout=(5,10),allow_redirects=False)
   expected=hmac.new(secret.encode(),response.content,hashlib.sha256).hexdigest()
@@ -33,6 +35,10 @@ def reserve_outbound67(uri,body=None):
  except (ValueError,TypeError) as e:
   if isinstance(e,OutboundPaused67):raise
   raise OutboundPaused67('流量保护响应无效，已暂停远端计算。') from None
+ finally:
+  elapsed=time.perf_counter()-started
+  with _stats_lock:
+   _stats['checks']+=1;_stats['total_seconds']+=elapsed;_stats['maximum_seconds']=max(_stats['maximum_seconds'],elapsed)
 
 def install_traffic_guard67(app):
  global _installed
@@ -76,4 +82,8 @@ def install_traffic_guard67(app):
   return await call_next(request)
  from starlette.middleware.gzip import GZipMiddleware
  app.add_middleware(GZipMiddleware,minimum_size=1000)
-
+ @app.get('/private/traffic-performance')
+ def traffic_performance():
+  with _stats_lock:d=dict(_stats)
+  d['average_seconds']=d['total_seconds']/d['checks'] if d['checks'] else None
+  return d
