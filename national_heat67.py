@@ -44,8 +44,11 @@ def calculate(year,month,folder,progress=print):
  projection=ee.ImageCollection('MODIS/061/MOD11A1').first().select('LST_Day_1km').projection()
  epoch=min(2020,max(1975,year//5*5));smod=ee.Image('JRC/GHSL/P2023A/GHS_SMOD_V2-0/'+str(epoch)).select('smod_code')
  urban=smod.eq(30);rural=smod.gte(11).And(smod.lte(13))
- dem=ee.Image('USGS/SRTMGL1_003').select('elevation').reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).setDefaultProjection(projection)
- slope=ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).setDefaultProjection(projection)
+ # As in the validated regional method, finish the 30m-to-MODIS aggregation
+ # before applying land-cover masks. Merely changing the default projection
+ # leaves the mask operation requesting oversized 30m intermediates.
+ dem=ee.Image('USGS/SRTMGL1_003').select('elevation').reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(projection)
+ slope=ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(projection)
  # Native-grid DEM controls the rural reference, not the raster's colours.
  # Materialize the 375 scalar urban heights first. Nesting a national
  # reduceRegions inside reduceToImage inside another reduceRegions forces
