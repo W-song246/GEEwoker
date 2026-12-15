@@ -11,6 +11,7 @@ from datetime import date,timedelta
 REGIONS=['华北','东北','华东','华中','华南','西南','西北']
 PALETTE=['1364ba','36bde3','b9f4ed','fff1bc','ffbd55','f3703e','c52539']
 REVISION='nationwide-monthly-urban-rural67-v1'
+COMPUTE_TOLERANCE=.003
 
 def area_scopes(raw):
  """Official map collections also include line symbols, not admin areas."""
@@ -28,15 +29,16 @@ def prepare_scopes(folder):
   rows=[province] if pc[:2] in ['11','12','31','50','71','81','82'] else collection(pc,1)['features']
   for f in rows:
    if f.get('geometry',{}).get('type') not in ('Polygon','MultiPolygon'):continue
-   p=f['properties'];features.append({'type':'Feature','properties':{'code':str(p.get('adcode') or p.get('code')),'name':p.get('name',pc),'province':pc,'region':region},'geometry':mapping(shape(f['geometry']).simplify(.001,preserve_topology=True))})
+   p=f['properties'];features.append({'type':'Feature','properties':{'code':str(p.get('adcode') or p.get('code')),'name':p.get('name',pc),'province':pc,'region':region},'geometry':mapping(shape(f['geometry']).simplify(COMPUTE_TOLERANCE,preserve_topology=True))})
  (folder/'scopes67.json').write_text(json.dumps({'type':'FeatureCollection','features':features},ensure_ascii=False,separators=(',',':')),'utf8')
 
 def calculate(year,month,folder,progress=print):
  import ee
  folder=Path(folder);folder.mkdir(exist_ok=True,parents=True)
- if not (folder/'scopes67.json').is_file():prepare_scopes(folder)
+ if not (folder/'scopes70.json').is_file():
+  prepare_scopes(folder);(folder/'scopes67.json').replace(folder/'scopes70.json')
  first=date(year,month,1);last=date(year,month,calendar.monthrange(year,month)[1]);days=(last-first).days+1
- raw=json.loads((folder/'scopes67.json').read_text('utf8'));raw['features']=area_scopes(raw);props={f['properties']['code']:f['properties'] for f in raw['features']}
+ raw=json.loads((folder/'scopes70.json').read_text('utf8'));raw['features']=area_scopes(raw);props={f['properties']['code']:f['properties'] for f in raw['features']};geometries={f['properties']['code']:f['geometry'] for f in raw['features']}
  fc=ee.FeatureCollection(raw['features']);bounds=[[[p[0],p[1]] for f in raw['features'] for polygon in (f['geometry']['coordinates'] if f['geometry']['type']=='MultiPolygon' else [f['geometry']['coordinates']]) for ring in polygon for p in ring]]
  points=bounds[0];w,e=min(p[0] for p in points),max(p[0] for p in points);s,n=min(p[1] for p in points),max(p[1] for p in points)
  projection=ee.ImageCollection('MODIS/061/MOD11A1').first().select('LST_Day_1km').projection()
@@ -63,7 +65,9 @@ def calculate(year,month,folder,progress=print):
   for label,mask in [('urban',urban),('rural',rural)]:
    valid=area.updateMask(mask).updateMask(image.mask())
    stack=stack.addBands(valid.rename(part+'_'+label+'_area')).addBands(image.multiply(valid).rename(part+'_'+label+'_sum'))
- raw_stats=stack.reduceRegions(collection=fc,reducer=ee.Reducer.sum(),crs=projection,tileScale=8).getInfo()
+ # Only numbers return to the small Worker; the original computation geometry
+ # is already held locally and need not be returned by Earth Engine again.
+ raw_stats=stack.reduceRegions(collection=fc,reducer=ee.Reducer.sum(),crs=projection,tileScale=8).map(lambda f:f.setGeometry(None)).getInfo()
  cities=[];refs=[]
  for feature in raw_stats['features']:
   p=feature['properties'];code=p['code'];item={**props[code]}
@@ -75,12 +79,12 @@ def calculate(year,month,folder,progress=print):
    item[part]={'uhi_c':u-r if ok else None,'urban_c':u if ok else None,'rural_c':r if ok else None,'urban_area_km2':ua/1e6,'rural_area_km2':ra/1e6,'urban_coverage':ua/ut if ut else 0,'rural_coverage':ra/rt if rt else 0,'status':'ready' if ok else 'unavailable'}
    if ok:reference[part]=r
   cities.append(item)
-  refs.append(ee.Feature(ee.Geometry(feature['geometry']),{'code':code,**reference}))
+  refs.append(ee.Feature(ee.Geometry(geometries[code]),{'code':code,**reference}))
  progress('全域参考已完成：'+str(len(cities))+'个行政单元；生成热岛栅格')
  ref_fc=ee.FeatureCollection(refs);images={}
  output={
   'revision':REVISION,'source_mode':'live','status':'ready','year':year,'month':month,'start':first.isoformat(),'end':last.isoformat(),'code':'100000','bounds':[[s,w],[n,e]],'cities':cities,'total_units':len(cities),'regions':REGIONS,
-  'method':{'title':'月合成城市—乡村地表温差','formula':'SUHI = Turban,monthly − Trural,monthly','urban':'GHSL SMOD=30；行政范围内全部城市中心网格','rural':'同一行政范围内GHSL=11—13；与城区平均高程差≤100m，坡度≤5°','quality':'MOD11A1 mandatory QA=0，LST误差等级≤2K；每网格当月至少20%有效日期；城乡均至少5km²、有效面积至少20%','aggregation':'城市指标为全部城区有效面积加权均温减乡村有效面积加权均温；七区按城市等权汇总并保留城市分布；栅格为各像元相对本行政区乡村均温的温差','resolution_m':1000,'ghsl_epoch':epoch,'temporal_support':'质量筛选后的月合成，非逐日同日城郊配对；详细地区研究采用同日配对方法'},
+  'method':{'title':'月合成城市—乡村地表温差','formula':'SUHI = Turban,monthly − Trural,monthly','urban':'GHSL SMOD=30；行政范围内全部城市中心网格','rural':'同一行政范围内GHSL=11—13；与城区平均高程差≤100m，坡度≤5°','quality':'MOD11A1 mandatory QA=0，LST误差等级≤2K；每网格当月至少20%有效日期；城乡均至少5km²、有效面积至少20%','aggregation':'城市指标为全部城区有效面积加权均温减乡村有效面积加权均温；七区按城市等权汇总并保留城市分布；栅格为各像元相对本行政区乡村均温的温差','resolution_m':1000,'compute_geometry_tolerance_degrees':COMPUTE_TOLERANCE,'ghsl_epoch':epoch,'temporal_support':'质量筛选后的月合成，非逐日同日城郊配对；详细地区研究采用同日配对方法'},
   'sources':[{'name':'NASA MOD11A1 V6.1','url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'},{'name':'JRC GHSL SMOD V2.0','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_SMOD_V2-0'},{'name':'SRTM高程','url':'https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003'}],
   'map_scale':{'minimum':-5,'maximum':5,'unit':'℃','palette':PALETTE,'label':'相对本行政区乡村均温的地表温差'},'created':time.time()}
  for part in ['day','night']:
@@ -101,6 +105,8 @@ def calculate(year,month,folder,progress=print):
 
 def job(query,download_map=None):
  import os
- folder=Path(os.getenv('MELON_ATLAS67_CACHE_DIR','/tmp/melon-atlas67'));result=calculate(query.start.year,query.start.month,folder,progress=lambda s:None)
+ import logging,resource
+ def progress(s):logging.getLogger('uvicorn.error').info('National atlas: %s; peak RSS %.1f MB',s,resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)
+ folder=Path(os.getenv('MELON_ATLAS67_CACHE_DIR','/tmp/melon-atlas67'));result=calculate(query.start.year,query.start.month,folder,progress=progress)
  result['image_data']={part:base64.b64encode((folder/name).read_bytes()).decode('ascii') for part,name in result['images'].items()}
  return result
