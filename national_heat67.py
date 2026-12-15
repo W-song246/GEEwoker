@@ -12,6 +12,12 @@ REGIONS=['华北','东北','华东','华中','华南','西南','西北']
 PALETTE=['1364ba','36bde3','b9f4ed','fff1bc','ffbd55','f3703e','c52539']
 REVISION='nationwide-monthly-urban-rural67-v1'
 
+def area_scopes(raw):
+ """Official map collections also include line symbols, not admin areas."""
+ features=[f for f in raw['features'] if f.get('geometry',{}).get('type') in ('Polygon','MultiPolygon')]
+ if len({f['properties']['code'] for f in features})!=len(features):raise ValueError('Duplicate administrative area')
+ return features
+
 def prepare_scopes(folder):
  from official_boundaries36 import collection
  from shapely.geometry import shape,mapping
@@ -21,6 +27,7 @@ def prepare_scopes(folder):
   pc=str(province['properties'].get('adcode') or province['properties'].get('code'));region=next(k for k,v in regions.items() if pc[:2] in v)
   rows=[province] if pc[:2] in ['11','12','31','50','71','81','82'] else collection(pc,1)['features']
   for f in rows:
+   if f.get('geometry',{}).get('type') not in ('Polygon','MultiPolygon'):continue
    p=f['properties'];features.append({'type':'Feature','properties':{'code':str(p.get('adcode') or p.get('code')),'name':p.get('name',pc),'province':pc,'region':region},'geometry':mapping(shape(f['geometry']).simplify(.001,preserve_topology=True))})
  (folder/'scopes67.json').write_text(json.dumps({'type':'FeatureCollection','features':features},ensure_ascii=False,separators=(',',':')),'utf8')
 
@@ -29,7 +36,7 @@ def calculate(year,month,folder,progress=print):
  folder=Path(folder);folder.mkdir(exist_ok=True,parents=True)
  if not (folder/'scopes67.json').is_file():prepare_scopes(folder)
  first=date(year,month,1);last=date(year,month,calendar.monthrange(year,month)[1]);days=(last-first).days+1
- raw=json.loads((folder/'scopes67.json').read_text('utf8'));props={f['properties']['code']:f['properties'] for f in raw['features']}
+ raw=json.loads((folder/'scopes67.json').read_text('utf8'));raw['features']=area_scopes(raw);props={f['properties']['code']:f['properties'] for f in raw['features']}
  fc=ee.FeatureCollection(raw['features']);bounds=[[[p[0],p[1]] for f in raw['features'] for polygon in (f['geometry']['coordinates'] if f['geometry']['type']=='MultiPolygon' else [f['geometry']['coordinates']]) for ring in polygon for p in ring]]
  points=bounds[0];w,e=min(p[0] for p in points),max(p[0] for p in points);s,n=min(p[1] for p in points),max(p[1] for p in points)
  projection=ee.ImageCollection('MODIS/061/MOD11A1').first().select('LST_Day_1km').projection()
@@ -97,4 +104,3 @@ def job(query,download_map=None):
  folder=Path(os.getenv('MELON_ATLAS67_CACHE_DIR','/tmp/melon-atlas67'));result=calculate(query.start.year,query.start.month,folder,progress=lambda s:None)
  result['image_data']={part:base64.b64encode((folder/name).read_bytes()).decode('ascii') for part,name in result['images'].items()}
  return result
-
