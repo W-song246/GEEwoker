@@ -11,6 +11,7 @@ from datetime import date,timedelta
 REGIONS=['华北','东北','华东','华中','华南','西南','西北']
 PALETTE=['1364ba','36bde3','b9f4ed','fff1bc','ffbd55','f3703e','c52539']
 REVISION='nationwide-monthly-urban-rural67-v1'
+RASTER_REVISION='national-local-rural-reference82-v1'
 COMPUTE_TOLERANCE=.003
 
 def area_scopes(raw):
@@ -72,19 +73,27 @@ def calculate(year,month,folder,progress=print,request=None,only_provinces=None)
   reference={}
   for part in ['day','night']:
    ua=p.get(part+'_urban_area') or 0;ra=p.get(part+'_rural_area') or 0;ut=p.get('urban_total') or 0;rt=p.get('rural_total') or 0
-   ok=ua>=5e6 and ra>=5e6 and ua>=ut*.2 and ra>=rt*.2
+   rural_ok=ra>=5e6 and ra>=rt*.2
+   ok=rural_ok and ua>=5e6 and ua>=ut*.2
    u=(p.get(part+'_urban_sum') or 0)/ua if ua else None;r=(p.get(part+'_rural_sum') or 0)/ra if ra else None
    item[part]={'uhi_c':u-r if ok else None,'urban_c':u if ok else None,'rural_c':r if ok else None,'urban_area_km2':ua/1e6,'rural_area_km2':ra/1e6,'urban_coverage':ua/ut if ut else 0,'rural_coverage':ra/rt if rt else 0,'status':'ready' if ok else 'unavailable'}
-   if ok:reference[part]=r
+   # A single observed pixel needs a reliable rural baseline, whereas a
+   # published city-wide index also needs sufficient urban observations.
+   if rural_ok:reference[part]=r
+   item[part]['map_reference_available']=rural_ok
   cities.append(item)
   refs.append(ee.Feature(ee.Geometry(geometries[code]),{'code':code,**reference}))
  progress('全域参考已完成：'+str(len(cities))+'个行政单元；生成热岛栅格')
  ref_fc=ee.FeatureCollection(refs);images={}
  output={
-  'revision':REVISION,'source_mode':'live','status':'ready','year':year,'month':month,'start':first.isoformat(),'end':last.isoformat(),'code':'100000','bounds':[[s,w],[n,e]],'cities':cities,'total_units':len(cities),'regions':REGIONS,
+  'revision':REVISION,'raster_revision':RASTER_REVISION,'source_mode':'live','status':'ready','year':year,'month':month,'start':first.isoformat(),'end':last.isoformat(),'code':'100000','bounds':[[s,w],[n,e]],'cities':cities,'total_units':len(cities),'regions':REGIONS,
+  'map_reference_units':{part:sum(c[part]['map_reference_available'] for c in cities) for part in ('day','night')},
   'method':{'title':'月合成城市—乡村地表温差','formula':'SUHI = Turban,monthly − Trural,monthly','urban':'GHSL SMOD=30；行政范围内全部城市中心网格','rural':'同一行政范围内GHSL=11—13；与城区平均高程差≤100m，坡度≤5°','quality':'MOD11A1 mandatory QA=0，LST误差等级≤2K；每网格当月至少20%有效日期；城乡均至少5km²、有效面积至少20%','aggregation':'城市指标为全部城区有效面积加权均温减乡村有效面积加权均温；七区按城市等权汇总并保留城市分布；栅格为各像元相对本行政区乡村均温的温差','resolution_m':1000,'compute_geometry_tolerance_degrees':COMPUTE_TOLERANCE,'ghsl_epoch':epoch,'computation':'分省归约；高程与月统计分别校验、断点缓存；统一生成全国栅格','temporal_support':'质量筛选后的月合成，非逐日同日城郊配对；详细地区研究采用同日配对方法'},
   'sources':[{'name':'NASA MOD11A1 V6.1','url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'},{'name':'JRC GHSL SMOD V2.0','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_SMOD_V2-0'},{'name':'SRTM高程','url':'https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003'}],
-  'map_scale':{'minimum':-5,'maximum':5,'unit':'℃','palette':PALETTE,'label':'相对本行政区乡村均温的地表温差'},'created':time.time()}
+  'map_scale':{'minimum':-5,'maximum':5,'unit':'℃','palette':PALETTE,'label':'相对本行政区乡村均温的地表温差'},
+  'map_method':'逐像元计算当月有效地表温度与本行政区地形匹配乡村均温的差。只要当前像元和乡村基准都通过质量筛选即可绘图。城市最高、最低和平均值还要求城区通过有效面积门槛。',
+  'map_nodata':'深蓝底面表示有效卫星观测或合格的本地乡村参考不足；两者都满足时才绘制温差。',
+  'created':time.time()}
  for part in ['day','night']:
   reference=ref_fc.filter(ee.Filter.notNull([part])).reduceToImage([part],ee.Reducer.first()).setDefaultProjection(projection)
   anomaly=composite.select(part).subtract(reference).rename('suhi')
