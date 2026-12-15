@@ -47,8 +47,14 @@ def calculate(year,month,folder,progress=print):
  dem=ee.Image('USGS/SRTMGL1_003').select('elevation').reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).setDefaultProjection(projection)
  slope=ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).setDefaultProjection(projection)
  # Native-grid DEM controls the rural reference, not the raster's colours.
- urban_heights=dem.updateMask(urban).reduceRegions(collection=fc,reducer=ee.Reducer.mean(),crs=projection,tileScale=4)
- matched=urban_heights.filter(ee.Filter.notNull(['mean']));urban_height=matched.reduceToImage(['mean'],ee.Reducer.first()).setDefaultProjection(projection)
+ # Materialize the 375 scalar urban heights first. Nesting a national
+ # reduceRegions inside reduceToImage inside another reduceRegions forces
+ # Earth Engine to request an oversized intermediate reprojection.
+ progress('计算各行政单元城区平均高程')
+ height_rows=dem.updateMask(urban).reduceRegions(collection=fc,reducer=ee.Reducer.mean(),crs=projection,tileScale=8).map(lambda f:f.setGeometry(None)).getInfo()
+ height_features=[ee.Feature(ee.Geometry(geometries[f['properties']['code']]),{'mean':f['properties']['mean']}) for f in height_rows['features'] if f['properties'].get('mean') is not None]
+ progress('城区平均高程已完成：'+str(len(height_features))+'个单元')
+ matched=ee.FeatureCollection(height_features);urban_height=matched.reduceToImage(['mean'],ee.Reducer.first()).setDefaultProjection(projection)
  rural=rural.And(dem.subtract(urban_height).abs().lte(100)).And(slope.lte(5))
  def prepare(im):
   bands=[]
