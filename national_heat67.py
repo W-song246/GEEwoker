@@ -42,13 +42,13 @@ def calculate(year,month,folder,progress=print):
  fc=ee.FeatureCollection(raw['features']);bounds=[[[p[0],p[1]] for f in raw['features'] for polygon in (f['geometry']['coordinates'] if f['geometry']['type']=='MultiPolygon' else [f['geometry']['coordinates']]) for ring in polygon for p in ring]]
  points=bounds[0];w,e=min(p[0] for p in points),max(p[0] for p in points);s,n=min(p[1] for p in points),max(p[1] for p in points)
  projection=ee.ImageCollection('MODIS/061/MOD11A1').first().select('LST_Day_1km').projection()
- epoch=min(2020,max(1975,year//5*5));smod=ee.Image('JRC/GHSL/P2023A/GHS_SMOD_V2-0/'+str(epoch)).select('smod_code').reproject(projection)
+ epoch=min(2020,max(1975,year//5*5));smod=ee.Image('JRC/GHSL/P2023A/GHS_SMOD_V2-0/'+str(epoch)).select('smod_code')
  urban=smod.eq(30);rural=smod.gte(11).And(smod.lte(13))
- dem=ee.Image('USGS/SRTMGL1_003').select('elevation').reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(projection)
- slope=ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(projection)
+ dem=ee.Image('USGS/SRTMGL1_003').select('elevation').reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).setDefaultProjection(projection)
+ slope=ee.Terrain.slope(ee.Image('USGS/SRTMGL1_003')).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).setDefaultProjection(projection)
  # Native-grid DEM controls the rural reference, not the raster's colours.
  urban_heights=dem.updateMask(urban).reduceRegions(collection=fc,reducer=ee.Reducer.mean(),crs=projection,tileScale=4)
- matched=urban_heights.filter(ee.Filter.notNull(['mean']));urban_height=matched.reduceToImage(['mean'],ee.Reducer.first()).reproject(projection)
+ matched=urban_heights.filter(ee.Filter.notNull(['mean']));urban_height=matched.reduceToImage(['mean'],ee.Reducer.first()).setDefaultProjection(projection)
  rural=rural.And(dem.subtract(urban_height).abs().lte(100)).And(slope.lte(5))
  def prepare(im):
   bands=[]
@@ -88,7 +88,7 @@ def calculate(year,month,folder,progress=print):
   'sources':[{'name':'NASA MOD11A1 V6.1','url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'},{'name':'JRC GHSL SMOD V2.0','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_SMOD_V2-0'},{'name':'SRTM高程','url':'https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003'}],
   'map_scale':{'minimum':-5,'maximum':5,'unit':'℃','palette':PALETTE,'label':'相对本行政区乡村均温的地表温差'},'created':time.time()}
  for part in ['day','night']:
-  reference=ref_fc.filter(ee.Filter.notNull([part])).reduceToImage([part],ee.Reducer.first()).reproject(projection)
+  reference=ref_fc.filter(ee.Filter.notNull([part])).reduceToImage([part],ee.Reducer.first()).setDefaultProjection(projection)
   anomaly=composite.select(part).subtract(reference).rename('suhi')
   # Complete national grid, clipped by the original official polygons.
   visual=anomaly.clipToCollection(fc).visualize(min=-5,max=5,palette=PALETTE,forceRgbOutput=True)
