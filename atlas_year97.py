@@ -61,6 +61,8 @@ def prepare_observation(image):
 
 def calculate(year,months,folder,request=None,progress=print,only_provinces=None,persist=True,force=False):
     import ee
+    from ee_transport98 import install
+    install()
     from national_heat67 import prepare_scopes,area_scopes
     request=request or (lambda function:function())
     months=sorted(months)
