@@ -9,6 +9,7 @@ from pathlib import Path
 from homepage_gee import SCHEMA,PRODUCTS,cached_calculate,worker_cache_path,full_month,national_history_plan,BOUNDARY_REVISION,query_overview_statistics,register_immutable_boundary35
 
 _priority=threading.local()
+_restricted_quota=False
 
 @contextmanager
 def gee_priority(value):
@@ -38,7 +39,7 @@ class GeeGate:
             try:
                 # Background work can use only one slot, leaving the other for
                 # interactive queries. At most two Google requests execute.
-                while (len(self.owners)>=self.capacity or token!=min(self.waiting,key=rank)
+                while (len(self.owners)>=(1 if _restricted_quota else self.capacity) or token!=min(self.waiting,key=rank)
                        or (rank(token)[0]>=10 and any(p>=10 for p in self.owners.values()))):
                     remaining=deadline-time.monotonic()
                     if not blocking or remaining<=0:return False
@@ -50,7 +51,7 @@ class GeeGate:
     def release(self):
         with self.condition:self.owners.pop(threading.get_ident(),None);self.condition.notify_all()
     def health(self):
-        with self.condition:return {'active':bool(self.owners),'active_requests':len(self.owners),'capacity':self.capacity,'background_limit':1,'waiting':len(self.waiting),'priorities':sorted(t[0]() if callable(t[0]) else t[0] for t in self.waiting)}
+        with self.condition:return {'active':bool(self.owners),'active_requests':len(self.owners),'capacity':1 if _restricted_quota else self.capacity,'restricted_quota':_restricted_quota,'background_limit':1,'waiting':len(self.waiting),'priorities':sorted(t[0]() if callable(t[0]) else t[0] for t in self.waiting)}
 
 
 class QueryJobs:
@@ -122,6 +123,7 @@ class QueryJobs:
                 for thread in threads:thread.start()
             return self.entries[key].copy()
     def work(self,work_queue=None):
+        global _restricted_quota
         work_queue=work_queue or self.queue
         while not self.stop.is_set():
             try:key,operation,query=work_queue.get(timeout=.5)
@@ -137,7 +139,9 @@ class QueryJobs:
                     except Exception as error:
                         detail=getattr(error,'detail',{})
                         reason=str(detail.get('message','') if isinstance(detail,dict) else detail).lower()
-                        retryable=getattr(error,'status_code',0) in (429,503) or any(s in reason for s in ('429','too many concurrent','temporarily','503','timed out','timeout','connection reset','deadline exceeded','internal error','内部暂时错误'))
+                        if 'restricted mode' in reason:
+                            _restricted_quota=True
+                        retryable=getattr(error,'status_code',0) in (429,503) or any(s in reason for s in ('429','too many concurrent','too many requests','concurrency limit','restricted mode','temporarily','503','timed out','timeout','connection reset','deadline exceeded','internal error','内部暂时错误'))
                         if not retryable or attempt==2:raise
                         with self.lock:self.entries[key]={'status':'retrying','job_id':key,'retry_after':1}
                         if self.stop.wait(2*(attempt+1)):raise RuntimeError('Worker stopping')
@@ -484,6 +488,7 @@ def register_place_search49(app,check_token):
                 data={'features':data['features'][:8]}
                 tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps({'expires':time.time()+604800,'data':data},ensure_ascii=False),encoding='utf-8');os.replace(tmp,path);return data
             except (requests.RequestException,ValueError):raise HTTPException(502,'地点搜索线路暂不可用。') from None
+
 
 
 
