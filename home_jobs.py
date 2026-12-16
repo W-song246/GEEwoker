@@ -3,7 +3,7 @@
 Only public national cached snapshots are readable without the private Worker token.
 All arbitrary computations remain behind the original authentication dependency.
 """
-import itertools,json,logging,os,queue,threading,time,hashlib,copy
+import itertools,json,logging,os,queue,threading,time,hashlib,copy,gc
 from contextlib import contextmanager
 from pathlib import Path
 from homepage_gee import SCHEMA,PRODUCTS,cached_calculate,worker_cache_path,full_month,national_history_plan,BOUNDARY_REVISION,query_overview_statistics,register_immutable_boundary35
@@ -100,7 +100,7 @@ class QueryJobs:
         if saved is not None:return {'status':'ready','job_id':key,'cache_hit':True,'result':saved}
         with self.lock:
             entry=self.entries.get(key)
-            if entry and entry.get('status')=='ready' and entry.get('expires',0)<=time.time():
+            if entry and entry.get('status')=='ready':
                 self.entries.pop(key,None);entry=None
             return copy.deepcopy(entry) if entry else None
     def submit(self,operation,query):
@@ -132,7 +132,7 @@ class QueryJobs:
                 with self.lock:self.entries[key]={'status':'running','job_id':key,'retry_after':.6}
                 for attempt in range(3):
                     try:
-                        with gee_priority(3 if operation=='overview' else 10 if operation in ('relationship','heat_island','heat50_geometry','heat50_statistics','heat50_image','thermal_factors50','heat50_factors63','heat50_layer63','national_heat67') else 0):result=self.compute(operation,query)
+                        with gee_priority(10 if operation=='national_heat67' else 3 if operation=='overview' else 4 if operation in ('relationship','heat_island','heat50_geometry','heat50_statistics','heat50_image','thermal_factors50','heat50_factors63','heat50_layer63') else 0):result=self.compute(operation,query)
                         break
                     except Exception as error:
                         detail=getattr(error,'detail',{})
@@ -152,7 +152,10 @@ class QueryJobs:
                 path=self.root/(key+'.json');temp=path.with_suffix('.tmp')
                 temp.write_text(json.dumps({'expires':time.time()+lifetime,'data':result},allow_nan=False),encoding='utf-8');os.replace(temp,path)
                 elapsed=round(time.monotonic()-began,3)
-                with self.lock:self.entries[key]={'status':'ready','job_id':key,'result':result,'compute_seconds':elapsed,'cache_hit':False,'expires':time.time()+lifetime}
+                with self.lock:self.entries[key]={'status':'ready','job_id':key,'compute_seconds':elapsed,'cache_hit':False,'expires':time.time()+lifetime}
+                # Completed payloads live on disk. In-memory job records contain
+                # only lifecycle metadata, including after the worker goes idle.
+                del result
                 logging.getLogger('uvicorn.error').info('GEE interactive %s ready in %.3fs',operation,elapsed)
             except Exception as error:
                 # Never return raw exception text that might contain credentials.
@@ -164,15 +167,17 @@ class QueryJobs:
                 with self.lock:self.active.discard(key)
                 work_queue.task_done()
                 with self.lock:
-                    if len(self.entries)>256:
+                    if len(self.entries)>128:
                         for old in list(self.entries):
-                            if len(self.entries)<=192:break
+                            if len(self.entries)<=96:break
                             if self.entries[old]['status'] in ('ready','failed'):self.entries.pop(old)
+                # EE graphs can form cycles. Release them between jobs.
+                gc.collect()
     def is_busy(self):
         with self.lock:return bool(self.active or self.queue.qsize() or self.supplement_queue.qsize() or time.monotonic()-self.last_interactive<10)
 
     def health(self):
-        with self.lock:return {'revision':6,'research_workbench_api':'heat-research76-v1','thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize()+self.atlas_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'atlas_queued':self.atlas_queue.qsize(),'atlas_durable_intermediates':True,'atlas_raster_revision':'national-local-rural-reference82-v1','persistent':True}
+        with self.lock:return {'revision':6,'research_workbench_api':'heat-research88-v1','completed_payload_storage':'disk','metadata_limit':128,'thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize()+self.atlas_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'atlas_queued':self.atlas_queue.qsize(),'atlas_durable_intermediates':True,'atlas_raster_revision':'national-local-rural-reference82-v1','persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):
@@ -353,8 +358,9 @@ class HomeJobs:
                     with self.lock:self.entries[key]={**data,'retry_after':2,'priority':min(priority,self.entries.get(key,{}).get('priority',priority))}
                 result=cached_calculate(payload,self.download_map,self.slot,progress)
                 result.setdefault('status','ready');result['compute_seconds']=round(time.monotonic()-began,3)
-                with self.lock:self.entries[key]=result
+                with self.lock:self.entries[key]={'status':'ready','schema':SCHEMA,'compute_seconds':result['compute_seconds']}
                 self.remember_ready(payload,result)
+                del result
                 logging.getLogger('uvicorn.error').info('National %s %s-%s %s ready in %.2fs',payload['operation'],payload['year'],payload['month'],payload['metric'],time.monotonic()-began)
             except HomeYield35:
                 with self.lock:priority=self.entries.get(key,{}).get('priority',priority)
