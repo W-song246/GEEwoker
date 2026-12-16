@@ -224,3 +224,19 @@ def job(query,run_gee=None):
             'statistics_only':True,'method_revision':'nationwide-monthly-urban-rural67-v1',
             'execution':'shared-terrain-year97','created':time.time()}
 
+
+def month_job(query,run_gee=None):
+    """Keep the installed monthly coordinator while preparing its whole year."""
+    import logging
+    import national_heat67
+    if run_gee:run_gee(lambda:None)
+    year=query.start.year
+    if 2019<=year<=2026:
+        months=[month for month in range(1,13)
+                if date(year,month,calendar.monthrange(year,month)[1])<date.today()]
+        calculate(year,months,Path(os.getenv('MELON_ATLAS67_CACHE_DIR','/tmp/melon-atlas67')),
+            request=run_gee,progress=lambda text:logging.getLogger('uvicorn.error').info('National year: %s',text))
+    result=national_heat67.job(query,run_gee=run_gee,render=False)
+    result['execution']='shared-terrain-year97'
+    return result
+
