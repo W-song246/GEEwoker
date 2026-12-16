@@ -253,7 +253,17 @@ def register_query_jobs(app,check_token,run_gee,download_map):
             history_started.set()
         threading.Thread(target=prepare_owned_history96,name='owner-requested-seven-year-atlas',daemon=True).start()
     service.auto_prepare=launch_owned_history96
-    app.add_event_handler('startup',launch_owned_history96)
+    # FastAPI's current release uses router lifespan contexts. Preserve the
+    # application's existing EE startup checks and launch our owned task once.
+    from contextlib import asynccontextmanager
+    previous_lifespan=app.router.lifespan_context
+    @asynccontextmanager
+    async def requested_history_lifespan(application):
+        async with previous_lifespan(application) as state:
+            launch_owned_history96()
+            try:yield state
+            finally:service.stop.set()
+    app.router.lifespan_context=requested_history_lifespan
     @app.post('/research2/heat50/references',dependencies=[Depends(check_token)])
     def restore_reference50(body:dict):
         from numeric_observations46 import heat50_restore_reference
