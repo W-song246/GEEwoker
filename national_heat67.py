@@ -33,7 +33,7 @@ def prepare_scopes(folder):
    p=f['properties'];features.append({'type':'Feature','properties':{'code':str(p.get('adcode') or p.get('code')),'name':p.get('name',pc),'province':pc,'region':region},'geometry':mapping(shape(f['geometry']).simplify(COMPUTE_TOLERANCE,preserve_topology=True))})
  (folder/'scopes67.json').write_text(json.dumps({'type':'FeatureCollection','features':features},ensure_ascii=False,separators=(',',':')),'utf8')
 
-def calculate(year,month,folder,progress=print,request=None,only_provinces=None):
+def calculate(year,month,folder,progress=print,request=None,only_provinces=None,render=True):
  import ee
  request=request or (lambda fn:fn())
  folder=Path(folder);folder.mkdir(exist_ok=True,parents=True)
@@ -83,7 +83,7 @@ def calculate(year,month,folder,progress=print,request=None,only_provinces=None)
    item[part]['map_reference_available']=rural_ok
   cities.append(item)
   refs.append(ee.Feature(ee.Geometry(geometries[code]),{'code':code,**reference}))
- progress('全域参考已完成：'+str(len(cities))+'个行政单元；生成热岛栅格')
+ progress('全域参考已完成：'+str(len(cities))+'个行政单元')
  ref_fc=ee.FeatureCollection(refs);images={}
  output={
   'revision':REVISION,'raster_revision':RASTER_REVISION,'source_mode':'live','status':'ready','year':year,'month':month,'start':first.isoformat(),'end':last.isoformat(),'code':'100000','bounds':[[s,w],[n,e]],'cities':cities,'total_units':len(cities),'regions':REGIONS,
@@ -94,6 +94,12 @@ def calculate(year,month,folder,progress=print,request=None,only_provinces=None)
   'map_method':'逐像元计算当月有效地表温度与本行政区地形匹配乡村均温的差。只要当前像元和乡村基准都通过质量筛选即可绘图。城市最高、最低和平均值还要求城区通过有效面积门槛。',
   'map_nodata':'深蓝底面表示有效卫星观测或合格的本地乡村参考不足；两者都满足时才绘制温差。',
   'created':time.time()}
+ if not render:
+  output.update(images={},statistics_only=True)
+  from atlas_batches76 import atomic_json
+  atomic_json(folder/f'{year}-{month:02}.json',output)
+  progress('全国城市月统计完成')
+  return output
  for part in ['day','night']:
   reference=ref_fc.filter(ee.Filter.notNull([part])).reduceToImage([part],ee.Reducer.first()).setDefaultProjection(projection)
   anomaly=composite.select(part).subtract(reference).rename('suhi')
@@ -110,11 +116,13 @@ def calculate(year,month,folder,progress=print,request=None,only_provinces=None)
  target=folder/f'{year}-{month:02}.json';target.write_text(json.dumps(output,ensure_ascii=False,allow_nan=False,separators=(',',':')),'utf8')
  return output
 
-def job(query,download_map=None,run_gee=None):
+def job(query,download_map=None,run_gee=None,render=True):
  import os
  import logging,resource
  def progress(s):logging.getLogger('uvicorn.error').info('National atlas: %s; peak RSS %.1f MB',s,resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)
  if run_gee:run_gee(lambda:None)
- folder=Path(os.getenv('MELON_ATLAS67_CACHE_DIR','/tmp/melon-atlas67'));result=calculate(query.start.year,query.start.month,folder,progress=progress,request=run_gee)
+ folder=Path(os.getenv('MELON_ATLAS67_CACHE_DIR','/tmp/melon-atlas67'));result=calculate(query.start.year,query.start.month,folder,progress=progress,request=run_gee,render=render)
  result['image_data']={part:base64.b64encode((folder/name).read_bytes()).decode('ascii') for part,name in result['images'].items()}
  return result
+
+
