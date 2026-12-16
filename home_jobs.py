@@ -70,9 +70,12 @@ class QueryJobs:
         if operation=='national_heat97':
             import atlas_year97
             result=atlas_year97.job(query,run_gee=self.run_gee)
-        elif operation in ('national_heat67','national_heat89'):
+        elif operation=='national_heat89':
+            import atlas_year97
+            result=atlas_year97.month_job(query,run_gee=self.run_gee)
+        elif operation=='national_heat67':
             import national_heat67
-            result=national_heat67.job(query,run_gee=self.run_gee,render=operation=='national_heat67')
+            result=national_heat67.job(query,run_gee=self.run_gee,render=True)
         elif operation in ('heat50_factors63','heat50_layer63'):
             import research_worker63
             result=self.run_gee(lambda:getattr(research_worker63,operation)(query,self.download_map))
