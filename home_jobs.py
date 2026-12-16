@@ -61,6 +61,7 @@ class QueryJobs:
         self.compute=compute or self.calculate
         self.lock=threading.RLock();self.entries={};self.queue=queue.Queue(64);self.supplement_queue=queue.Queue(64);self.atlas_queue=queue.Queue(2)
         self.thread=None;self.active=set();self.stop=threading.Event();self.last_interactive=0
+        self.auto_prepare=None;self.history96={}
         self.root=Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))
         self.root.mkdir(parents=True,exist_ok=True)
     def calculate(self,operation,query):
@@ -111,6 +112,7 @@ class QueryJobs:
                 self.entries.pop(key,None);entry=None
             return copy.deepcopy(entry) if entry else None
     def submit(self,operation,query):
+        if self.auto_prepare:self.auto_prepare()
         key=self.identity(operation,query)
         with self.lock:
             entry=self.status(key)
@@ -187,7 +189,9 @@ class QueryJobs:
         with self.lock:return bool(self.active or self.queue.qsize() or self.supplement_queue.qsize() or time.monotonic()-self.last_interactive<10)
 
     def health(self):
-        with self.lock:return {'revision':6,'research_workbench_api':'heat-research88-v1','national_statistics_api':'province-statistics89','national_year_api':'shared-terrain-year97','completed_payload_storage':'disk','metadata_limit':128,'thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize()+self.atlas_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'atlas_queued':self.atlas_queue.qsize(),'atlas_durable_intermediates':True,'atlas_raster_revision':'national-local-rural-reference82-v1','persistent':True}
+        from ee_transport98 import health
+        transport=health()
+        with self.lock:return {'revision':6,'research_workbench_api':'heat-research88-v1','national_statistics_api':'province-statistics89','national_year_api':'shared-terrain-year97','national_month_api':'shared-year97','request_transport':transport,'owned_atlas_history':copy.deepcopy(self.history96),'recent_error_types':[e.get('error_type') for e in list(self.entries.values()) if e.get('status')=='failed'][-3:],'completed_payload_storage':'disk','metadata_limit':128,'thermal_workbench_api':'thermal-workbench50-v1','observations_api':'native-daily-observations-v1','heat_island_api':'ghsl-centre-rural-equal-area-terrain-native-v3','active':bool(self.active),'active_queries':len(self.active),'queued':self.queue.qsize()+self.supplement_queue.qsize()+self.atlas_queue.qsize(),'primary_queued':self.queue.qsize(),'supplement_queued':self.supplement_queue.qsize(),'atlas_queued':self.atlas_queue.qsize(),'atlas_durable_intermediates':True,'atlas_raster_revision':'national-local-rural-reference82-v1','persistent':True}
 
 
 def register_query_jobs(app,check_token,run_gee,download_map):
@@ -205,6 +209,51 @@ def register_query_jobs(app,check_token,run_gee,download_map):
     class NationalYearQuery97(ExplorerQuery):
         atlas_months:list[int]=Field(min_length=1,max_length=12)
     service=QueryJobs(run_gee,download_map);app.state.query_jobs=service
+    # This one deployment is explicitly authorized for the seven-year atlas.
+    # Keep all other deployments' default historical precomputation disabled.
+    owned_range=os.getenv('RENDER_SERVICE_ID')=='srv-dcgcbdugekts73eh2qs0'
+    history_started=threading.Event()
+    service.history96={'enabled':owned_range,'visible_years':list(range(2020,2027)),
+                       'baseline_year':2019,'status':'idle','year':None,'completed_years':[]}
+    def prepare_owned_history96():
+        from datetime import date
+        import calendar
+        for year in range(2026,2018,-1):
+            months=[month for month in range(1,13)
+                    if date(year,month,calendar.monthrange(year,month)[1])<date.today()]
+            if not months:continue
+            query=NationalYearQuery97(city='中国',district=None,metric='temperature',
+                start=date(year,1,1),end=date(year,months[-1],calendar.monthrange(year,months[-1])[1]),
+                atlas_months=months)
+            with service.lock:service.history96.update(status='preparing',year=year,error_type=None)
+            while not service.stop.is_set():
+                entry=service.submit('national_heat97',query)
+                if entry.get('status')=='busy':
+                    service.stop.wait(10);continue
+                key=entry.get('job_id')
+                while key and entry and entry.get('status') not in ('ready','failed') and not service.stop.is_set():
+                    service.stop.wait(8);entry=service.status(key)
+                if service.stop.is_set():return
+                if entry and entry.get('status')=='ready':
+                    result=entry.get('result') or service.read(key)
+                    if (result and result.get('source_mode')=='live' and result.get('year')==year
+                        and result.get('months')==months
+                        and all(result.get('units_per_month',{}).get(str(month))==375 for month in months)):
+                        with service.lock:service.history96['completed_years'].append(year)
+                        logging.getLogger('uvicorn.error').info('National year %s verified and saved',year)
+                        break
+                with service.lock:service.history96.update(status='retrying',error_type=(entry or {}).get('error_type','result_not_ready'))
+                service.stop.wait(60)
+                with service.lock:service.history96.update(status='preparing')
+        with service.lock:service.history96.update(status='complete',year=None,error_type=None)
+    def launch_owned_history96():
+        if not owned_range:return
+        with service.lock:
+            if history_started.is_set():return
+            history_started.set()
+        threading.Thread(target=prepare_owned_history96,name='owner-requested-seven-year-atlas',daemon=True).start()
+    service.auto_prepare=launch_owned_history96
+    app.add_event_handler('startup',launch_owned_history96)
     @app.post('/research2/heat50/references',dependencies=[Depends(check_token)])
     def restore_reference50(body:dict):
         from numeric_observations46 import heat50_restore_reference
