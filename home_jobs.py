@@ -218,7 +218,7 @@ def register_query_jobs(app,check_token,run_gee,download_map):
     def prepare_owned_history96():
         from datetime import date
         import calendar
-        for year in range(2026,2018,-1):
+        for year in (2020,2019,2026,2025,2024,2023,2022,2021):
             months=[month for month in range(1,13)
                     if date(year,month,calendar.monthrange(year,month)[1])<date.today()]
             if not months:continue

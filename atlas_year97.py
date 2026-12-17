@@ -200,8 +200,8 @@ def calculate(year,months,folder,request=None,progress=print,only_provinces=None
                     path=checkpoints.folder/f'{year}-{month:02}'/f'{province}-root{suffix}.json'
                     rows_by_month[month]=checkpoints.write(path,fingerprint(part,'monthly',epoch,year,month),rows,part)
                 return rows_by_month
-            for index in range(0,len(missing),12):
-                completed=reduce(batch,missing[index:index+12])
+            for index in range(0,len(missing),4):
+                completed=reduce(batch,missing[index:index+4])
                 for month,rows in completed.items():
                     path=checkpoints.folder/f'{year}-{month:02}'/(province+'.json')
                     whole[month]=checkpoints.write(path,fingerprint(batch,'monthly',epoch,year,month),rows,batch)
