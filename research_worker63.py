@@ -1,4 +1,4 @@
-'Measured SUHI targets, attributed raster layers and original-grid predictors.'
+"""Measured SUHI targets, attributed raster layers and original-grid predictors."""
 import base64, copy, hashlib, json, math, re, threading, time
 from datetime import timedelta
 from pathlib import Path
@@ -22,10 +22,18 @@ UNITS63 = {'suhi_c': '℃', 'lst_c': '℃', 'ndvi': 'NDVI', 'ndbi': 'NDBI', 'tre
 
 def _statistics63(query):
     clean = LegacyQuery63.model_validate({k: v for k, v in query.model_dump().items() if k in ('city', 'district', 'metric', 'start', 'end', 'reference', 'thermal_period')})
+    path = _heat_stats_path50(clean)
     try:
-        return json.loads(_heat_stats_path50(clean).read_text('utf8'))
-    except (OSError, ValueError):
-        return n.heat50_statistics(clean)
+        from datetime import date
+        saved = json.loads(path.read_text('utf8'))
+        age = time.time() - path.stat().st_mtime
+        lifetime = 90 * 86400 if clean.end < date.today().replace(day=1) else 6 * 3600
+        revision = n.RING_HEAT50 if clean.reference == 'ring' else n.HEAT_REVISION49
+        if 0 <= age <= lifetime and saved.get('source_mode') == 'live' and (saved.get('boundary_revision') == n.BOUNDARY_REVISION) and (saved.get('method_revision') == revision) and (saved.get('city') == clean.city) and (saved.get('district') == clean.district) and (saved.get('start') == clean.start.isoformat()) and (saved.get('end') == clean.end.isoformat()):
+            return {**saved, 'shared_statistics_cache': True}
+    except (OSError, ValueError, TypeError):
+        pass
+    return n.heat50_statistics(clean)
 
 def _gdp63(query, projection):
     year = min(2020, max(1990, query.start.year // 5 * 5))
@@ -235,9 +243,6 @@ def _native_view63(query, factor, d, scope):
 def heat50_factors63(query, download_map=None):
     began = time.monotonic()
     d, stack, _, extent, area, projection = stack63(query)
-    # Choose the original MODIS cells once, before evaluating fine-resolution
-    # predictor bands. Sampling the entire multi-resolution stack over the
-    # whole city inflated the working tiles for long date ranges.
     target = ['lst_c', 'suhi_c', 'longitude', 'latitude', 'grid_x', 'grid_y']
     raw = stack.select(target).sample(region=extent, projection=projection, numPixels=2400, seed=5011, dropNulls=False, tileScale=8, geometries=False).getInfo()
     rows = []
@@ -247,11 +252,8 @@ def heat50_factors63(query, download_map=None):
             rows.append({k: v for k, v in p.items() if isinstance(v, (int, float)) and math.isfinite(v)})
     if not rows:
         raise HTTPException(422, '本时段没有有效热岛网格样本。')
-    # All groups use identical pixel centers and a left join. A missing
-    # predictor never drops an otherwise valid thermal observation or turns
-    # into a fabricated zero. The transport sentinel is discarded here.
     points = ee.FeatureCollection([ee.Feature(ee.Geometry.Point([r['longitude'], r['latitude']]), {'sample_id63': i}) for i, r in enumerate(rows)])
-    sentinel = -1e30
+    sentinel = -1e+30
     features = list(d['features'])
 
     def sample_group(names):
@@ -259,7 +261,7 @@ def heat50_factors63(query, download_map=None):
             image = stack.select(names).toDouble().unmask(sentinel, sameFootprint=False)
             sampled = image.sampleRegions(collection=points, properties=['sample_id63'], projection=projection, tileScale=16, geometries=False).getInfo()
         except ee.EEException as error:
-            if len(names) > 1 and any(s in str(error).lower() for s in ('memory', 'capacity', 'timeout', 'timed out')):
+            if len(names) > 1 and any((s in str(error).lower() for s in ('memory', 'capacity', 'timeout', 'timed out'))):
                 middle = len(names) // 2
                 sample_group(names[:middle])
                 sample_group(names[middle:])
@@ -270,9 +272,8 @@ def heat50_factors63(query, download_map=None):
             index = int(props['sample_id63'])
             for name in names:
                 value = props.get(name)
-                if isinstance(value, (int, float)) and math.isfinite(value) and value > -1e29:
+                if isinstance(value, (int, float)) and math.isfinite(value) and (value > -1e+29):
                     rows[index][name] = value
-
     for index in range(0, len(features), 3):
         sample_group(features[index:index + 3])
     d['sampling'].update(execution='fixed-native-cells-factor-batches-v5-double', group_size=3, missing='每个因子在同一批原生温度网格独立取值；缺测仍为空，不删除其他有效因子的样本。')
