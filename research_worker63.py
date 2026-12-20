@@ -256,7 +256,7 @@ def heat50_factors63(query, download_map=None):
 
     def sample_group(names):
         try:
-            image = stack.select(names).unmask(sentinel, sameFootprint=False)
+            image = stack.select(names).toDouble().unmask(sentinel, sameFootprint=False)
             sampled = image.sampleRegions(collection=points, properties=['sample_id63'], projection=projection, tileScale=16, geometries=False).getInfo()
         except ee.EEException as error:
             if len(names) > 1 and any(s in str(error).lower() for s in ('memory', 'capacity', 'timeout', 'timed out')):
@@ -275,7 +275,7 @@ def heat50_factors63(query, download_map=None):
 
     for index in range(0, len(features), 3):
         sample_group(features[index:index + 3])
-    d['sampling'].update(execution='fixed-native-cells-factor-batches-v4', group_size=3, missing='每个因子在同一批原生温度网格独立取值；缺测仍为空，不删除其他有效因子的样本。')
+    d['sampling'].update(execution='fixed-native-cells-factor-batches-v5-double', group_size=3, missing='每个因子在同一批原生温度网格独立取值；缺测仍为空，不删除其他有效因子的样本。')
     return {**{k: v for k, v in d.items() if k not in ('reference', 'urban_feature', 'rural_feature', 'geometry')}, 'operation': 'heat50_factors63', 'source_mode': 'live', 'status': 'ready', 'rows': rows, 'sample_count': len(rows), 'target': 'suhi_c', 'elapsed_seconds': round(time.monotonic() - began, 3)}
 
 def _landsat63(query):
