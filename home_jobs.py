@@ -119,7 +119,7 @@ class QueryJobs:
     @staticmethod
     def identity(operation, query):
         raw = query.model_dump(mode='json') if hasattr(query, 'model_dump') else query
-        return hashlib.sha256(json.dumps(['explorer-jobs-v2', BOUNDARY_REVISION, 'approved-reference-20261130', operation, raw] + (['heat-research63-layer-v7-science27'] if operation == 'heat50_layer63' else ['heat-research63-factors-v5-area27'] if operation == 'heat50_factors63' else ['factor-grid50-v2'] if operation == 'thermal_factors50' else ['thermal-workbench50-v2'] if operation.startswith('heat50_') else []) + (['heat49-planar-v3'] if operation == 'heat_island' else []) + (['overview-night-v3-district'] if operation == 'overview' else []), sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(json.dumps(['explorer-jobs-v2', BOUNDARY_REVISION, 'approved-reference-20261130', operation, raw] + (['heat-research63-layer-v8-science27'] if operation == 'heat50_layer63' else ['heat-research63-factors-v5-area27'] if operation == 'heat50_factors63' else ['factor-grid50-v2'] if operation == 'thermal_factors50' else ['thermal-workbench50-v2'] if operation.startswith('heat50_') else []) + (['heat49-planar-v3'] if operation == 'heat_island' else []) + (['overview-night-v3-district'] if operation == 'overview' else []), sort_keys=True).encode()).hexdigest()
 
     def read(self, key):
         try:
