@@ -16,9 +16,9 @@ temperature = n.temperature
 _stack_lock63 = threading.RLock()
 _stacks63 = {}
 _gdp_cache63 = {}
-PALETTES63 = {'suhi_c': ['2455a4', '55b8dc', 'f7f7e9', 'ffb256', 'c32d35'], 'lst_c': ['173f96', '53b8e8', '9fe3cb', 'ffe68a', 'ef754e', 'bb2847'], 'ndvi': ['e8d8b0', 'bbdb65', '58b330', '176b2a'], 'ndbi': ['32999b', 'f1ead0', 'b7644b'], 'tree_fraction': ['eee4bd', '87bc4b', '125c31'], 'built_fraction': ['f3edda', 'de8f55', '8e3d36'], 'built_surface_fraction': ['f3edda', 'de8f55', '8e3d36'], 'water_fraction': ['edf8fa', '60b7d1', '1355a4'], 'building_height_m': ['182a6d', '7048a5', 'd96b73', 'f9d37a'], 'population_density_km2': ['e9e5f0', 'ac8cc2', '693b91', '32175c'], 'gdp_density_ppp_km2': ['f5ebc5', 'e9af4a', 'd36736', '8c2446'], 'elevation_m': ['326d68', 'afbb7c', 'b58d63', 'e6e0db'], 'slope_deg': ['e8e9b6', 'b3b36b', '8a643f'], 'albedo': ['243e68', 'a1b8d0', 'f6f2da']}
-FIXED63 = {'suhi_c': [-8, 8], 'lst_c': [-20, 50], 'ndvi': [-0.2, 1], 'ndbi': [-1, 1], 'tree_fraction': [0, 1], 'built_fraction': [0, 1], 'built_surface_fraction': [0, 1], 'water_fraction': [0, 1], 'building_height_m': [0, 40], 'population_density_km2': [0, 20000], 'gdp_density_ppp_km2': [0, 1000000000.0], 'elevation_m': [0, 1500], 'slope_deg': [0, 40], 'albedo': [0, 1]}
-UNITS63 = {'suhi_c': '℃', 'lst_c': '℃', 'ndvi': 'NDVI', 'ndbi': 'NDBI', 'tree_fraction': '比例', 'built_fraction': '比例', 'built_surface_fraction': '比例', 'water_fraction': '比例', 'building_height_m': 'm', 'population_density_km2': '人/km²', 'gdp_density_ppp_km2': '2017国际美元PPP/km²', 'elevation_m': 'm', 'slope_deg': '°', 'albedo': '反照率'}
+PALETTES63 = {'uhi_frequency27': ['102c50', '298eaa', 'f3ce65', 'e14b35'], 'suhi_c': ['2455a4', '55b8dc', 'f7f7e9', 'ffb256', 'c32d35'], 'lst_c': ['173f96', '53b8e8', '9fe3cb', 'ffe68a', 'ef754e', 'bb2847'], 'ndvi': ['e8d8b0', 'bbdb65', '58b330', '176b2a'], 'ndbi': ['32999b', 'f1ead0', 'b7644b'], 'tree_fraction': ['eee4bd', '87bc4b', '125c31'], 'built_fraction': ['f3edda', 'de8f55', '8e3d36'], 'built_surface_fraction': ['f3edda', 'de8f55', '8e3d36'], 'water_fraction': ['edf8fa', '60b7d1', '1355a4'], 'building_height_m': ['182a6d', '7048a5', 'd96b73', 'f9d37a'], 'population_density_km2': ['e9e5f0', 'ac8cc2', '693b91', '32175c'], 'gdp_density_ppp_km2': ['f5ebc5', 'e9af4a', 'd36736', '8c2446'], 'elevation_m': ['326d68', 'afbb7c', 'b58d63', 'e6e0db'], 'slope_deg': ['e8e9b6', 'b3b36b', '8a643f'], 'albedo': ['243e68', 'a1b8d0', 'f6f2da']}
+FIXED63 = {'uhi_frequency27': [0, 100], 'suhi_c': [-8, 8], 'lst_c': [-20, 50], 'ndvi': [-0.2, 1], 'ndbi': [-1, 1], 'tree_fraction': [0, 1], 'built_fraction': [0, 1], 'built_surface_fraction': [0, 1], 'water_fraction': [0, 1], 'building_height_m': [0, 40], 'population_density_km2': [0, 20000], 'gdp_density_ppp_km2': [0, 1000000000.0], 'elevation_m': [0, 1500], 'slope_deg': [0, 40], 'albedo': [0, 1]}
+UNITS63 = {'uhi_frequency27': '%', 'suhi_c': '℃', 'lst_c': '℃', 'ndvi': 'NDVI', 'ndbi': 'NDBI', 'tree_fraction': '比例', 'built_fraction': '比例', 'built_surface_fraction': '比例', 'water_fraction': '比例', 'building_height_m': 'm', 'population_density_km2': '人/km²', 'gdp_density_ppp_km2': '2017国际美元PPP/km²', 'elevation_m': 'm', 'slope_deg': '°', 'albedo': '反照率'}
 _statistics_locks63 = [threading.RLock() for _ in range(32)]
 
 def _statistics63(query):
@@ -196,7 +196,7 @@ def _native_view63(query, factor, d, scope):
         source = {'id': factor, 'title': title, 'dataset': dataset, 'resolution_m': resolution, 'unit': UNITS63[factor], 'quality': quality, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/' + dataset.replace('/', '_')}
         dates = collection.map(lambda im: im.set('source_date63', im.date().format('YYYY-MM-dd'))).aggregate_array('source_date63').getInfo()
         return (image, [source], dates, False)
-    if factor in ('suhi_c', 'lst_c'):
+    if factor in ('suhi_c', 'lst_c', 'uhi_frequency27'):
         stats = _statistics63(query)
         period = getattr(query, 'thermal_period', 'day')
         valid = [r for r in stats['night_daily' if period == 'night' else 'daily'] if r['paired_valid']]
@@ -208,8 +208,16 @@ def _native_view63(query, factor, d, scope):
         observations = _heat_collection50(query, scope).map(lambda im: im.set('date63', im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('date63', dates))
         temperature = observations.select(period)
         image = observations.map(lambda im: im.select(period).subtract(ee.Number(refs.get(im.date().format('YYYY-MM-dd')))).rename('suhi_c').toFloat()).mean() if factor == 'suhi_c' else temperature.mean().rename('lst_c')
-        image = image.setDefaultProjection(projection).updateMask(temperature.count().gte(max(1, math.ceil(len(dates) * 0.2))))
-        return (image, [{'id': factor, 'title': 'MOD11A1 同日城郊参考的地表热岛' if factor == 'suhi_c' else 'MOD11A1 地表温度', 'dataset': city.DATASET, 'resolution_m': 1000, 'unit': '℃', 'quality': '城郊共同有效日期；每个显示网格至少覆盖20%的共同有效日期', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'}], dates, False)
+        if factor == 'uhi_frequency27':
+            threshold = float(getattr(query, 'frequency_threshold27', 1.0))
+            minimum = int(getattr(query, 'minimum_observations27', 3))
+            differences = observations.map(lambda im: im.select(period).subtract(ee.Number(refs.get(im.date().format('YYYY-MM-dd')))).rename('uhi'))
+            count = differences.count()
+            image = differences.map(lambda im: im.gt(threshold)).sum().divide(count).multiply(100).updateMask(count.gte(minimum)).rename(factor)
+            image = image.setDefaultProjection(projection)
+        else:
+            image = image.setDefaultProjection(projection).updateMask(temperature.count().gte(max(1, math.ceil(len(dates) * 0.2))))
+        return (image, [{'id': factor, 'title': 'MOD11A1 同日城郊参考的地表热岛' if factor == 'suhi_c' else 'MOD11A1 地表温度', 'dataset': city.DATASET, 'resolution_m': 1000, 'unit': '%' if factor == 'uhi_frequency27' else '℃', 'quality': '阈值>' + str(getattr(query, 'frequency_threshold27', 1.0)) + '℃；每个网格至少' + str(getattr(query, 'minimum_observations27', 3)) + '次有效观测；分母为本网格有效观测次数' if factor == 'uhi_frequency27' else '城郊共同有效日期；每个显示网格至少覆盖20%的共同有效日期', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'}], dates, False)
     if factor in ('tree_fraction', 'built_fraction', 'water_fraction'):
         if query.start.year < 2001:
             raise HTTPException(422, 'MCD12Q1地表覆盖从2001年开始；本时段该专题不可用，其余专题继续显示。')
@@ -245,7 +253,8 @@ def _native_view63(query, factor, d, scope):
 def heat50_factors63(query, download_map=None):
     began = time.monotonic()
     d, stack, _, extent, area, projection = stack63(query)
-    target = ['lst_c', 'suhi_c', 'longitude', 'latitude', 'grid_x', 'grid_y']
+    stack = stack.addBands(ee.Image.pixelArea().rename('cell_area_m2').setDefaultProjection(projection))
+    target = ['lst_c', 'suhi_c', 'longitude', 'latitude', 'grid_x', 'grid_y', 'cell_area_m2']
     raw = stack.select(target).sample(region=extent, projection=projection, numPixels=2400, seed=5011, dropNulls=False, tileScale=8, geometries=False).getInfo()
     rows = []
     for feature in raw['features']:
@@ -335,7 +344,7 @@ def heat50_layer63(query, download_map):
     else:
         feature, filename = city.city_boundary(query.city, query.district)
         scope = ee.Geometry(feature['geometry'])
-        if factor in ('suhi_c', 'lst_c'):
+        if factor in ('suhi_c', 'lst_c', 'uhi_frequency27'):
             d = _heat_envelope50(query, 'heat50_layer63')
         else:
             city.validate_period(query)
@@ -345,7 +354,40 @@ def heat50_layer63(query, download_map):
     image = bands.select(factor).clip(scope).rename('value')
     if factor not in ('suhi_c', 'lst_c'):
         projection = bands.select(factor).projection()
-    distribution = image.reduceRegion(reducer=ee.Reducer.percentile([2, 50, 98]).combine(ee.Reducer.minMax(), sharedInputs=True).combine(ee.Reducer.count(), sharedInputs=True), geometry=scope, crs=projection, maxPixels=30000000.0, tileScale=4).getInfo()
+    reducer = ee.Reducer.percentile([2, 50, 98]).combine(ee.Reducer.minMax(), sharedInputs=True).combine(ee.Reducer.count(), sharedInputs=True).combine(ee.Reducer.mean(), sharedInputs=True).combine(ee.Reducer.stdDev(), sharedInputs=True).combine(ee.Reducer.histogram(maxBuckets=32), sharedInputs=True)
+    distribution_request = image.reduceRegion(reducer=reducer, geometry=scope, crs=projection, maxPixels=30000000, tileScale=4)
+    from homepage_gee import canonical_children
+    children = canonical_children(d['boundary_code']) if not query.district and factor in ('suhi_c', 'uhi_frequency27') else []
+    district_features = [ee.Feature(v['geometry'], {'code': str(v['properties'].get('adcode', '')), 'name': v['properties'].get('name', '')}) for v in children[:64] if v.get('geometry')]
+    district_summary = []
+    grid_summary = {}
+    if factor == 'suhi_c' and product == 'modis':
+        area = ee.Image.pixelArea().updateMask(image.mask()).setDefaultProjection(projection)
+        classes = {'cold': image.lt(0), 'weak': image.gte(0).And(image.lt(1)), 'moderate': image.gte(1).And(image.lt(2)), 'strong': image.gte(2)}
+        areas = area.rename('valid')
+        counts = image.rename('valid')
+        for name, condition in classes.items():
+            areas = areas.addBands(area.updateMask(condition).rename(name))
+            counts = counts.addBands(image.updateMask(condition).rename(name))
+        requests27 = {'scope_area_m2': scope.area(1), 'distribution': distribution_request, 'areas': areas.reduceRegion(reducer=ee.Reducer.sum(), geometry=scope, crs=projection, maxPixels=30000000, tileScale=4), 'counts': counts.reduceRegion(reducer=ee.Reducer.count(), geometry=scope, crs=projection, maxPixels=30000000, tileScale=4)}
+        if district_features:
+            district_reducer = ee.Reducer.mean().combine(ee.Reducer.sum(), sharedInputs=True).combine(ee.Reducer.count(), sharedInputs=True).combine(ee.Reducer.percentile([25, 50, 75]), sharedInputs=True).combine(ee.Reducer.minMax(), sharedInputs=True)
+            requests27['districts'] = image.addBands(areas).reduceRegions(collection=ee.FeatureCollection(district_features), reducer=district_reducer, crs=projection, tileScale=4).map(lambda f: ee.Feature(None, f.toDictionary())).toList(64)
+        packed = ee.Dictionary(requests27).getInfo()
+        for item in packed.get('districts', []):
+            v = item.get('properties', item)
+            denominator = v.get('valid_sum') or 0
+            district_summary.append({'code': v.get('code'), 'name': v.get('name'), 'mean_c': v.get('value_mean'), 'count': v.get('value_count') or 0, 'minimum_c': v.get('value_min'), 'maximum_c': v.get('value_max'), 'q25_c': v.get('value_p25'), 'median_c': v.get('value_p50'), 'q75_c': v.get('value_p75'), 'strong_area_m2': v.get('strong_sum') or 0, 'valid_area_m2': denominator, 'strong_fraction': (v.get('strong_sum') or 0) / denominator if denominator else None, 'definition': '本研究城市整体郊区参考下的区县内有效原生网格分布；不同于各区县单独划城乡参考的城乡温差'})
+        distribution = packed['distribution']
+        den = packed['areas'].get('valid') or 0
+        grid_summary = {'revision': 'native-grid-science27-v1', 'population': '研究范围内原生MODIS有效网格，非行政区县均值', 'denominator': '有效观测网格与研究范围交集面积；缺测排除', 'scope_area_m2': packed['scope_area_m2'], 'coverage_fraction': den / packed['scope_area_m2'] if packed['scope_area_m2'] else None, 'valid_area_m2': den, 'valid_cells': packed['counts'].get('valid', 0), 'classes': [{'id': name, 'label': label, 'interval': interval, 'area_m2': packed['areas'].get(name) or 0, 'fraction': (packed['areas'].get(name) or 0) / den if den else None, 'cells': packed['counts'].get(name) or 0} for name, label, interval in [('cold', '冷岛', '<0℃'), ('weak', '弱热岛', '0≤ΔT<1℃'), ('moderate', '中热岛', '1≤ΔT<2℃'), ('strong', '强热岛', 'ΔT≥2℃')]], 'classification': '平台研究分级，不表述为国际统一标准', 'districts': district_summary, 'box_sample': '区县内时段平均热岛的原生有效网格，箱体为25/50/75百分位，须端为最小/最大'}
+    elif factor == 'uhi_frequency27' and district_features:
+        frequency_districts = image.reduceRegions(collection=ee.FeatureCollection(district_features), reducer=ee.Reducer.mean().combine(ee.Reducer.count(), sharedInputs=True), crs=projection, tileScale=4).map(lambda f: ee.Feature(None, f.toDictionary())).toList(64)
+        packed = ee.Dictionary({'distribution': distribution_request, 'districts': frequency_districts}).getInfo()
+        distribution = packed['distribution']
+        district_summary = [{'code': v.get('properties', v).get('code'), 'name': v.get('properties', v).get('name'), 'frequency_percent': v.get('properties', v).get('mean', v.get('properties', v).get('value_mean')), 'valid_grid_count': v.get('properties', v).get('count', v.get('properties', v).get('value_count')) or 0, 'definition': '最低有效观测约束后，各网格热岛频率的区县内均值'} for v in packed['districts']]
+    else:
+        distribution = distribution_request.getInfo()
     if not distribution.get('value_count'):
         raise HTTPException(422, '所选因子在当前研究范围没有有效像元。')
     low = distribution.get('value_p2')
@@ -353,6 +395,8 @@ def heat50_layer63(query, download_map):
     categorical = factor in ('tree_fraction', 'built_fraction', 'water_fraction')
     if categorical:
         low, high = (0, 1)
+    elif factor == 'uhi_frequency27':
+        low, high = (0, 100)
     elif display == 'fixed':
         low, high = FIXED63.get(factor, [-1, 1])
     elif factor == 'suhi_c':
@@ -384,4 +428,18 @@ def heat50_layer63(query, download_map):
     coords = scope.bounds(1).coordinates().getInfo()[0]
     bounds = [[min((x[1] for x in coords)), min((x[0] for x in coords))], [max((x[1] for x in coords)), max((x[0] for x in coords))]]
     source_id = 'landcover' if factor in ('tree_fraction', 'built_fraction', 'water_fraction') else 'terrain' if factor in ('elevation_m', 'slope_deg') else 'lst_c' if factor == 'suhi_c' else factor
-    return {**{k: d[k] for k in ('schema', 'dataset', 'metric', 'city', 'district', 'start', 'end', 'boundary_revision', 'boundary_code', 'boundary_geometry_sha256', 'method_revision')}, 'operation': 'heat50_layer63', 'source_mode': 'live', 'status': 'ready', 'map_png_base64': png, 'bounds': bounds, 'factor': factor, 'product': product, 'background': background, 'thermal_period': getattr(query, 'thermal_period', 'day'), 'display': display, 'dates': dates, 'sources': sources, 'distribution': distribution, 'map_scale': {'minimum': low, 'maximum': high, 'unit': UNITS63.get(factor, 'MNDWI'), 'palette': palette, 'mode': display, 'transform': transform, 'rule': '统一色标' if display == 'fixed' else '高对比专题；人口、GDP与建筑高度采用log(1+x)色阶，原始单位和数值保留' if transform == 'log1p' else '原始分类值0与1；不进行连续值插值' if categorical else '本区有效像元2—98百分位显示增强；' + ('热岛温差以0为中心；' if factor == 'suhi_c' else '') + '超出显示范围饱和着色，原始数值保留'}, 'elapsed_seconds': round(time.monotonic() - began, 3)}
+    return {**{k: d[k] for k in ('schema', 'dataset', 'metric', 'city', 'district', 'start', 'end', 'boundary_revision', 'boundary_code', 'boundary_geometry_sha256', 'method_revision')}, 'operation': 'heat50_layer63', 'source_mode': 'live', 'status': 'ready', 'map_png_base64': png, 'bounds': bounds, 'factor': factor, 'product': product, 'background': background, 'thermal_period': getattr(query, 'thermal_period', 'day'), 'display': display, 'dates': dates, 'sources': sources, 'distribution': distribution, 'district_frequency27': district_summary if factor == 'uhi_frequency27' else None, 'grid_summary27': grid_summary, 'frequency_parameters27': {'threshold_c': float(getattr(query, 'frequency_threshold27', 1.0)), 'minimum_observations': int(getattr(query, 'minimum_observations27', 3)), 'definition': '逐网格热岛强度超过阈值的有效观测次数÷该网格有效观测总次数；频率不代表连续持续天数'} if factor == 'uhi_frequency27' else None, 'map_scale': {'minimum': low, 'maximum': high, 'unit': UNITS63.get(factor, 'MNDWI'), 'palette': palette, 'mode': display, 'transform': transform, 'rule': '统一色标' if display == 'fixed' else '高对比专题；人口、GDP与建筑高度采用log(1+x)色阶，原始单位和数值保留' if transform == 'log1p' else '原始分类值0与1；不进行连续值插值' if categorical else '本区有效像元2—98百分位显示增强；' + ('热岛温差以0为中心；' if factor == 'suhi_c' else '') + '超出显示范围饱和着色，原始数值保留'}, 'elapsed_seconds': round(time.monotonic() - began, 3)}
+
+def heat50_point27(query, download_map=None):
+    feature, _ = city.city_boundary(query.city, query.district)
+    scope = ee.Geometry(feature['geometry'])
+    factor = getattr(query, 'factor', 'suhi_c')
+    if factor not in ('suhi_c', 'lst_c', 'uhi_frequency27'):
+        raise HTTPException(422, '该点查询只支持热岛、温度或频率')
+    d = _heat_envelope50(query, 'heat50_point27')
+    image, sources, dates, _ = _native_view63(query, factor, d, scope)
+    point = ee.Geometry.Point([query.point_longitude27, query.point_latitude27])
+    values = ee.Dictionary({'inside': scope.contains(point, 1), 'value': image.clip(scope).reduceRegion(reducer=ee.Reducer.first(), geometry=point, crs=image.projection(), maxPixels=1000)}).getInfo()
+    if not values['inside']:
+        raise HTTPException(422, '点击位置不在本研究行政范围内')
+    return {**{k: d[k] for k in ('schema', 'dataset', 'metric', 'city', 'district', 'start', 'end', 'boundary_revision', 'boundary_code', 'boundary_geometry_sha256', 'method_revision')}, 'operation': 'heat50_point27', 'source_mode': 'live', 'thermal_period': query.thermal_period, 'factor': factor, 'value': values['value'].get(factor), 'longitude': query.point_longitude27, 'latitude': query.point_latitude27, 'unit': UNITS63[factor], 'missing': values['value'].get(factor) is None, 'definition': '点击位置所在原生网格的本研究时段统计，不改变城乡参考区'}

@@ -95,7 +95,7 @@ class QueryJobs:
         elif operation == 'national_heat67':
             import national_heat67
             result = national_heat67.job(query, run_gee=self.run_gee, render=True)
-        elif operation in ('heat50_factors63', 'heat50_layer63'):
+        elif operation in ('heat50_factors63', 'heat50_layer63', 'heat50_point27'):
             import research_worker63
             result = self.run_gee(lambda: getattr(research_worker63, operation)(query, self.download_map))
         elif operation == 'heat50_statistics':
@@ -119,7 +119,7 @@ class QueryJobs:
     @staticmethod
     def identity(operation, query):
         raw = query.model_dump(mode='json') if hasattr(query, 'model_dump') else query
-        return hashlib.sha256(json.dumps(['explorer-jobs-v2', BOUNDARY_REVISION, 'approved-reference-20261130', operation, raw] + (['heat-research63-layer-v6'] if operation == 'heat50_layer63' else ['heat-research63-v3'] if operation == 'heat50_factors63' else ['factor-grid50-v2'] if operation == 'thermal_factors50' else ['thermal-workbench50-v2'] if operation.startswith('heat50_') else []) + (['heat49-planar-v3'] if operation == 'heat_island' else []) + (['overview-night-v3-district'] if operation == 'overview' else []), sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(json.dumps(['explorer-jobs-v2', BOUNDARY_REVISION, 'approved-reference-20261130', operation, raw] + (['heat-research63-layer-v7-science27'] if operation == 'heat50_layer63' else ['heat-research63-factors-v5-area27'] if operation == 'heat50_factors63' else ['factor-grid50-v2'] if operation == 'thermal_factors50' else ['thermal-workbench50-v2'] if operation.startswith('heat50_') else []) + (['heat49-planar-v3'] if operation == 'heat_island' else []) + (['overview-night-v3-district'] if operation == 'overview' else []), sort_keys=True).encode()).hexdigest()
 
     def read(self, key):
         try:
@@ -262,6 +262,10 @@ def register_query_jobs(app, check_token, run_gee, download_map):
         factor: str = 'suhi_c'
         display: Literal['local', 'fixed', 'classified'] = 'local'
         product: Literal['modis', 'landsat'] = 'modis'
+        frequency_threshold27: float = Field(default=1.0, ge=-8, le=20)
+        minimum_observations27: int = Field(default=3, ge=3, le=366)
+        point_longitude27: float = Field(default=0, ge=-180, le=180)
+        point_latitude27: float = Field(default=0, ge=-90, le=90)
 
     class NationalYearQuery97(ExplorerQuery):
         atlas_months: list[int] = Field(min_length=1, max_length=12)
@@ -340,7 +344,7 @@ def register_query_jobs(app, check_token, run_gee, download_map):
 
     @app.post('/research2/explorer/jobs/{operation}', dependencies=[Depends(check_token)])
     def submit(operation: str, body: dict):
-        models = {'national_heat97': NationalYearQuery97, 'national_heat89': ExplorerQuery, 'national_heat67': ExplorerQuery, 'heat50_factors63': ResearchQuery63, 'heat50_layer63': ResearchQuery63, 'heat50_geometry': HeatQuery50, 'heat50_statistics': HeatQuery50, 'heat50_image': HeatQuery50, 'thermal_factors50': HeatQuery50, 'overview': ExplorerQuery, 'region': ExplorerQuery, 'observations': ExplorerQuery, 'heat_island': ExplorerQuery, 'point': PointQuery, 'history': ExplorerQuery, 'relationship': RelationshipQuery}
+        models = {'national_heat97': NationalYearQuery97, 'national_heat89': ExplorerQuery, 'national_heat67': ExplorerQuery, 'heat50_factors63': ResearchQuery63, 'heat50_layer63': ResearchQuery63, 'heat50_point27': ResearchQuery63, 'heat50_geometry': HeatQuery50, 'heat50_statistics': HeatQuery50, 'heat50_image': HeatQuery50, 'thermal_factors50': HeatQuery50, 'overview': ExplorerQuery, 'region': ExplorerQuery, 'observations': ExplorerQuery, 'heat_island': ExplorerQuery, 'point': PointQuery, 'history': ExplorerQuery, 'relationship': RelationshipQuery}
         if operation not in models:
             raise HTTPException(404, 'Unknown operation')
         try:
