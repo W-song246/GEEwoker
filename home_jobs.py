@@ -72,7 +72,8 @@ class QueryJobs:
         self.lock = threading.RLock()
         self.entries = {}
         self.queue = queue.Queue(64)
-        self.supplement_queue = queue.Queue(64)
+        self.supplement_queue = queue.PriorityQueue(64)
+        self.supplement_order = itertools.count()
         self.atlas_queue = queue.Queue(2)
         self.thread = None
         self.active = set()
@@ -155,10 +156,14 @@ class QueryJobs:
                 self.last_interactive = time.monotonic()
             self.entries[key] = {'status': 'queued', 'job_id': key, 'retry_after': 0.6}
             work_queue = self.atlas_queue if operation in ('national_heat67', 'national_heat89', 'national_heat97') else self.supplement_queue if operation in ('relationship', 'overview', 'heat_island', 'heat50_geometry', 'heat50_statistics', 'heat50_image', 'thermal_factors50', 'heat50_factors63', 'heat50_layer63') else self.queue
-            work_queue.put_nowait((key, operation, query))
+            if work_queue is self.supplement_queue:
+                rank = 0 if operation in ('heat50_geometry', 'heat50_statistics') else 1 if operation == 'heat50_image' or (operation == 'heat50_layer63' and getattr(query, 'factor', 'suhi_c') == 'suhi_c') else 2 if operation in ('heat50_factors63', 'thermal_factors50') else 3
+                work_queue.put_nowait((rank, next(self.supplement_order), key, operation, query))
+            else:
+                work_queue.put_nowait((key, operation, query))
             if not self.thread or not self.thread.is_alive():
                 threads = [threading.Thread(target=self.work, args=(self.queue,), name='interactive-gee-jobs-' + str(i), daemon=True) for i in range(2)]
-                threads.append(threading.Thread(target=self.work, args=(self.supplement_queue,), name='supplement-gee-jobs', daemon=True))
+                threads.extend((threading.Thread(target=self.work, args=(self.supplement_queue,), name='supplement-gee-jobs-' + str(i), daemon=True) for i in range(2)))
                 threads.append(threading.Thread(target=self.work, args=(self.atlas_queue,), name='requested-atlas-jobs', daemon=True))
                 self.thread = threads[0]
                 for thread in threads:
@@ -170,7 +175,8 @@ class QueryJobs:
         work_queue = work_queue or self.queue
         while not self.stop.is_set():
             try:
-                key, operation, query = work_queue.get(timeout=0.5)
+                item = work_queue.get(timeout=0.5)
+                key, operation, query = item[-3:]
             except queue.Empty:
                 continue
             with self.lock:
@@ -240,7 +246,7 @@ class QueryJobs:
         from ee_transport98 import health
         transport = health()
         with self.lock:
-            return {'revision': 6, 'research_workbench_api': 'heat-research88-v1', 'national_statistics_api': 'province-statistics89', 'national_year_api': 'shared-terrain-year97', 'national_month_api': 'shared-year97', 'request_transport': transport, 'owned_atlas_history': copy.deepcopy(self.history96), 'recent_error_types': [e.get('error_type') for e in list(self.entries.values()) if e.get('status') == 'failed'][-3:], 'completed_payload_storage': 'disk', 'metadata_limit': 128, 'thermal_workbench_api': 'thermal-workbench50-v1', 'observations_api': 'native-daily-observations-v1', 'heat_island_api': 'ghsl-centre-rural-equal-area-terrain-native-v3', 'active': bool(self.active), 'active_queries': len(self.active), 'queued': self.queue.qsize() + self.supplement_queue.qsize() + self.atlas_queue.qsize(), 'primary_queued': self.queue.qsize(), 'supplement_queued': self.supplement_queue.qsize(), 'atlas_queued': self.atlas_queue.qsize(), 'atlas_durable_intermediates': True, 'atlas_raster_revision': 'national-local-rural-reference82-v1', 'persistent': True}
+            return {'revision': 6, 'research_workbench_api': 'heat-research88-v1', 'supplement_scheduler': 'priority-two-readers26', 'supplement_readers': 2, 'national_statistics_api': 'province-statistics89', 'national_year_api': 'shared-terrain-year97', 'national_month_api': 'shared-year97', 'request_transport': transport, 'owned_atlas_history': copy.deepcopy(self.history96), 'recent_error_types': [e.get('error_type') for e in list(self.entries.values()) if e.get('status') == 'failed'][-3:], 'completed_payload_storage': 'disk', 'metadata_limit': 128, 'thermal_workbench_api': 'thermal-workbench50-v1', 'observations_api': 'native-daily-observations-v1', 'heat_island_api': 'ghsl-centre-rural-equal-area-terrain-native-v3', 'active': bool(self.active), 'active_queries': len(self.active), 'queued': self.queue.qsize() + self.supplement_queue.qsize() + self.atlas_queue.qsize(), 'primary_queued': self.queue.qsize(), 'supplement_queued': self.supplement_queue.qsize(), 'atlas_queued': self.atlas_queue.qsize(), 'atlas_durable_intermediates': True, 'atlas_raster_revision': 'national-local-rural-reference82-v1', 'persistent': True}
 
 def register_query_jobs(app, check_token, run_gee, download_map):
     from fastapi import Depends, HTTPException

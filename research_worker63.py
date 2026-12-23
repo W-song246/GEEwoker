@@ -19,21 +19,23 @@ _gdp_cache63 = {}
 PALETTES63 = {'suhi_c': ['2455a4', '55b8dc', 'f7f7e9', 'ffb256', 'c32d35'], 'lst_c': ['173f96', '53b8e8', '9fe3cb', 'ffe68a', 'ef754e', 'bb2847'], 'ndvi': ['e8d8b0', 'bbdb65', '58b330', '176b2a'], 'ndbi': ['32999b', 'f1ead0', 'b7644b'], 'tree_fraction': ['eee4bd', '87bc4b', '125c31'], 'built_fraction': ['f3edda', 'de8f55', '8e3d36'], 'built_surface_fraction': ['f3edda', 'de8f55', '8e3d36'], 'water_fraction': ['edf8fa', '60b7d1', '1355a4'], 'building_height_m': ['182a6d', '7048a5', 'd96b73', 'f9d37a'], 'population_density_km2': ['e9e5f0', 'ac8cc2', '693b91', '32175c'], 'gdp_density_ppp_km2': ['f5ebc5', 'e9af4a', 'd36736', '8c2446'], 'elevation_m': ['326d68', 'afbb7c', 'b58d63', 'e6e0db'], 'slope_deg': ['e8e9b6', 'b3b36b', '8a643f'], 'albedo': ['243e68', 'a1b8d0', 'f6f2da']}
 FIXED63 = {'suhi_c': [-8, 8], 'lst_c': [-20, 50], 'ndvi': [-0.2, 1], 'ndbi': [-1, 1], 'tree_fraction': [0, 1], 'built_fraction': [0, 1], 'built_surface_fraction': [0, 1], 'water_fraction': [0, 1], 'building_height_m': [0, 40], 'population_density_km2': [0, 20000], 'gdp_density_ppp_km2': [0, 1000000000.0], 'elevation_m': [0, 1500], 'slope_deg': [0, 40], 'albedo': [0, 1]}
 UNITS63 = {'suhi_c': '℃', 'lst_c': '℃', 'ndvi': 'NDVI', 'ndbi': 'NDBI', 'tree_fraction': '比例', 'built_fraction': '比例', 'built_surface_fraction': '比例', 'water_fraction': '比例', 'building_height_m': 'm', 'population_density_km2': '人/km²', 'gdp_density_ppp_km2': '2017国际美元PPP/km²', 'elevation_m': 'm', 'slope_deg': '°', 'albedo': '反照率'}
+_statistics_locks63 = [threading.RLock() for _ in range(32)]
 
 def _statistics63(query):
     clean = LegacyQuery63.model_validate({k: v for k, v in query.model_dump().items() if k in ('city', 'district', 'metric', 'start', 'end', 'reference', 'thermal_period')})
     path = _heat_stats_path50(clean)
-    try:
-        from datetime import date
-        saved = json.loads(path.read_text('utf8'))
-        age = time.time() - path.stat().st_mtime
-        lifetime = 90 * 86400 if clean.end < date.today().replace(day=1) else 6 * 3600
-        revision = n.RING_HEAT50 if clean.reference == 'ring' else n.HEAT_REVISION49
-        if 0 <= age <= lifetime and saved.get('source_mode') == 'live' and (saved.get('boundary_revision') == n.BOUNDARY_REVISION) and (saved.get('method_revision') == revision) and (saved.get('city') == clean.city) and (saved.get('district') == clean.district) and (saved.get('start') == clean.start.isoformat()) and (saved.get('end') == clean.end.isoformat()):
-            return {**saved, 'shared_statistics_cache': True}
-    except (OSError, ValueError, TypeError):
-        pass
-    return n.heat50_statistics(clean)
+    with _statistics_locks63[int(hashlib.sha256(str(path).encode()).hexdigest()[:8], 16) % len(_statistics_locks63)]:
+        try:
+            from datetime import date
+            saved = json.loads(path.read_text('utf8'))
+            age = time.time() - path.stat().st_mtime
+            lifetime = 90 * 86400 if clean.end < date.today().replace(day=1) else 6 * 3600
+            revision = n.RING_HEAT50 if clean.reference == 'ring' else n.HEAT_REVISION49
+            if 0 <= age <= lifetime and saved.get('source_mode') == 'live' and (saved.get('boundary_revision') == n.BOUNDARY_REVISION) and (saved.get('method_revision') == revision) and (saved.get('city') == clean.city) and (saved.get('district') == clean.district) and (saved.get('start') == clean.start.isoformat()) and (saved.get('end') == clean.end.isoformat()):
+                return {**saved, 'shared_statistics_cache': True}
+        except (OSError, ValueError, TypeError):
+            pass
+        return n.heat50_statistics(clean)
 
 def _gdp63(query, projection):
     year = min(2020, max(1990, query.start.year // 5 * 5))
