@@ -260,7 +260,7 @@ def register_query_jobs(app, check_token, run_gee, download_map):
 
     class ResearchQuery63(HeatQuery50):
         factor: str = 'suhi_c'
-        display: Literal['local', 'fixed', 'classified'] = 'local'
+        display: Literal['local', 'fixed', 'classified', 'grades'] = 'local'
         product: Literal['modis', 'landsat'] = 'modis'
         frequency_threshold27: float = Field(default=1.0, ge=-8, le=20)
         minimum_observations27: int = Field(default=3, ge=3, le=366)

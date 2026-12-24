@@ -341,7 +341,7 @@ def heat50_layer63(query, download_map):
         if factor not in ('suhi_c', 'lst_c', 'ndvi', 'ndbi', 'mndwi'):
             raise HTTPException(422, '该因子使用对应专题的原始数据产品。')
         d, bands, scope, projection, dates = _landsat63(query)
-        sources = [{'id': factor, 'title': 'Landsat 8/9 同景质量筛选专题', 'dataset': 'LANDSAT/LC08/C02/T1_L2 + LC09', 'resolution_m': 100 if factor in ('lst_c', 'suhi_c') else 30, 'unit': UNITS63.get(factor, 'MNDWI'), 'url': 'https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC09_C02_T1_L2', 'quality': '白天过境；温度原始热红外100m、产品30m，计算使用100m网格；逐景减同景郊区均温后聚合'}]
+        sources = [{'id': factor, 'title': 'Landsat 8/9 同景质量筛选专题', 'dataset': 'LANDSAT/LC08/C02/T1_L2 + LC09', 'resolution_m': 100 if factor in ('lst_c', 'suhi_c') else 30, 'unit': '等级' if display=='grades' else UNITS63.get(factor, 'MNDWI'), 'url': 'https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC09_C02_T1_L2', 'quality': '白天过境；温度原始热红外100m、产品30m，计算使用100m网格；逐景减同景郊区均温后聚合'}]
     else:
         feature, filename = city.city_boundary(query.city, query.district)
         scope = ee.Geometry(feature['geometry'])
@@ -427,11 +427,17 @@ def heat50_layer63(query, download_map):
         else:
             viewlow = low
             viewhigh = high
+    if display=='grades':
+        if factor!='suhi_c':raise HTTPException(422,'等级专题仅用于地表热岛强度')
+        visible=classify_suhi28(image)
+        palette=['3288b8','dfc16f','f2a44d','e56943']
+        low,high,viewlow,viewhigh=0,3,0,3
+        transform='classes'
     png = download_map(visible, scope, palette=palette, minimum=viewlow, maximum=viewhigh, white_background=False)
     coords = scope.bounds(1).coordinates().getInfo()[0]
     bounds = [[min((x[1] for x in coords)), min((x[0] for x in coords))], [max((x[1] for x in coords)), max((x[0] for x in coords))]]
     source_id = 'landcover' if factor in ('tree_fraction', 'built_fraction', 'water_fraction') else 'terrain' if factor in ('elevation_m', 'slope_deg') else 'lst_c' if factor == 'suhi_c' else factor
-    return {**{k: d[k] for k in ('schema', 'dataset', 'metric', 'city', 'district', 'start', 'end', 'boundary_revision', 'boundary_code', 'boundary_geometry_sha256', 'method_revision')}, 'operation': 'heat50_layer63', 'source_mode': 'live', 'status': 'ready', 'map_png_base64': png, 'bounds': bounds, 'factor': factor, 'product': product, 'background': background, 'thermal_period': getattr(query, 'thermal_period', 'day'), 'display': display, 'dates': dates, 'sources': sources, 'distribution': distribution, 'district_frequency27': district_summary if factor == 'uhi_frequency27' else None, 'grid_summary27': grid_summary, 'frequency_parameters27': {'revision': 'frequency27-v2-float', 'threshold_c': float(getattr(query, 'frequency_threshold27', 1.0)), 'minimum_observations': int(getattr(query, 'minimum_observations27', 3)), 'definition': '逐网格热岛强度超过阈值的有效观测次数÷该网格有效观测总次数；频率不代表连续持续天数'} if factor == 'uhi_frequency27' else None, 'map_scale': {'minimum': low, 'maximum': high, 'unit': UNITS63.get(factor, 'MNDWI'), 'palette': palette, 'mode': display, 'transform': transform, 'rule': '统一色标' if display == 'fixed' else '高对比专题；人口、GDP与建筑高度采用log(1+x)色阶，原始单位和数值保留' if transform == 'log1p' else '原始分类值0与1；不进行连续值插值' if categorical else '本区有效像元2—98百分位显示增强；' + ('热岛温差以0为中心；' if factor == 'suhi_c' else '') + '超出显示范围饱和着色，原始数值保留'}, 'elapsed_seconds': round(time.monotonic() - began, 3)}
+    return {**{k: d[k] for k in ('schema', 'dataset', 'metric', 'city', 'district', 'start', 'end', 'boundary_revision', 'boundary_code', 'boundary_geometry_sha256', 'method_revision')}, 'operation': 'heat50_layer63', 'source_mode': 'live', 'status': 'ready', 'map_png_base64': png, 'bounds': bounds, 'factor': factor, 'product': product, 'background': background, 'thermal_period': getattr(query, 'thermal_period', 'day'), 'display': display, 'dates': dates, 'sources': sources, 'distribution': distribution, 'district_frequency27': district_summary if factor == 'uhi_frequency27' else None, 'grid_summary27': grid_summary, 'frequency_parameters27': {'revision': 'frequency27-v2-float', 'threshold_c': float(getattr(query, 'frequency_threshold27', 1.0)), 'minimum_observations': int(getattr(query, 'minimum_observations27', 3)), 'definition': '逐网格热岛强度超过阈值的有效观测次数÷该网格有效观测总次数；频率不代表连续持续天数'} if factor == 'uhi_frequency27' else None, 'map_scale': {'minimum': low, 'maximum': high, 'unit': '等级' if display=='grades' else UNITS63.get(factor, 'MNDWI'), 'palette': palette, 'mode': display, 'transform': transform, 'classes':['冷岛 <0℃','弱热岛 0–<1℃','中热岛 1–<2℃','强热岛 ≥2℃'] if display=='grades' else None,'rule': '原生热岛网格按0、1、2℃分级；缺测保持掩膜' if display=='grades' else '统一色标' if display == 'fixed' else '高对比专题；人口、GDP与建筑高度采用log(1+x)色阶，原始单位和数值保留' if transform == 'log1p' else '原始分类值0与1；不进行连续值插值' if categorical else '本区有效像元2—98百分位显示增强；' + ('热岛温差以0为中心；' if factor == 'suhi_c' else '') + '超出显示范围饱和着色，原始数值保留'}, 'elapsed_seconds': round(time.monotonic() - began, 3)}
 
 def heat50_point27(query, download_map=None):
     feature, _ = city.city_boundary(query.city, query.district)
@@ -446,3 +452,7 @@ def heat50_point27(query, download_map=None):
     if not values['inside']:
         raise HTTPException(422, '点击位置不在本研究行政范围内')
     return {**{k: d[k] for k in ('schema', 'dataset', 'metric', 'city', 'district', 'start', 'end', 'boundary_revision', 'boundary_code', 'boundary_geometry_sha256', 'method_revision')}, 'operation': 'heat50_point27', 'source_mode': 'live', 'thermal_period': query.thermal_period, 'factor': factor, 'value': values['value'].get(factor), 'longitude': query.point_longitude27, 'latitude': query.point_latitude27, 'unit': UNITS63[factor], 'missing': values['value'].get(factor) is None, 'definition': '点击位置所在原生网格的本研究时段统计，不改变城乡参考区'}
+
+
+def classify_suhi28(image):
+    return image.gte(0).add(image.gte(1)).add(image.gte(2)).updateMask(image.mask())
