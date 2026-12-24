@@ -32,7 +32,7 @@ class GeeGate:
         self.waiting = []
         self.counter = itertools.count()
         self.owners = {}
-        self.capacity = max(1, min(2, capacity or int(os.getenv('MELON_GEE_CONCURRENCY', '2'))))
+        self.capacity = max(1, min(4, capacity or int(os.getenv('MELON_GEE_CONCURRENCY', '4'))))
 
     def acquire(self, blocking=True, timeout=-1):
         token = (getattr(_priority, 'value', 0), next(self.counter))
@@ -163,7 +163,7 @@ class QueryJobs:
                 work_queue.put_nowait((key, operation, query))
             if not self.thread or not self.thread.is_alive():
                 threads = [threading.Thread(target=self.work, args=(self.queue,), name='interactive-gee-jobs-' + str(i), daemon=True) for i in range(2)]
-                threads.extend((threading.Thread(target=self.work, args=(self.supplement_queue,), name='supplement-gee-jobs-' + str(i), daemon=True) for i in range(2)))
+                threads.extend((threading.Thread(target=self.work, args=(self.supplement_queue,), name='supplement-gee-jobs-' + str(i), daemon=True) for i in range(4)))
                 threads.append(threading.Thread(target=self.work, args=(self.atlas_queue,), name='requested-atlas-jobs', daemon=True))
                 self.thread = threads[0]
                 for thread in threads:
@@ -246,7 +246,7 @@ class QueryJobs:
         from ee_transport98 import health
         transport = health()
         with self.lock:
-            return {'revision': 6, 'research_workbench_api': 'heat-research88-v1', 'supplement_scheduler': 'priority-two-readers26', 'supplement_readers': 2, 'national_statistics_api': 'province-statistics89', 'national_year_api': 'shared-terrain-year97', 'national_month_api': 'shared-year97', 'request_transport': transport, 'owned_atlas_history': copy.deepcopy(self.history96), 'recent_error_types': [e.get('error_type') for e in list(self.entries.values()) if e.get('status') == 'failed'][-3:], 'completed_payload_storage': 'disk', 'metadata_limit': 128, 'thermal_workbench_api': 'thermal-workbench50-v1', 'observations_api': 'native-daily-observations-v1', 'heat_island_api': 'ghsl-centre-rural-equal-area-terrain-native-v3', 'active': bool(self.active), 'active_queries': len(self.active), 'queued': self.queue.qsize() + self.supplement_queue.qsize() + self.atlas_queue.qsize(), 'primary_queued': self.queue.qsize(), 'supplement_queued': self.supplement_queue.qsize(), 'atlas_queued': self.atlas_queue.qsize(), 'atlas_durable_intermediates': True, 'atlas_raster_revision': 'national-local-rural-reference82-v1', 'persistent': True}
+            return {'revision': 6, 'research_workbench_api': 'heat-research88-v1', 'supplement_scheduler': 'priority-four-readers31', 'supplement_readers': 4, 'national_statistics_api': 'province-statistics89', 'national_year_api': 'shared-terrain-year97', 'national_month_api': 'shared-year97', 'request_transport': transport, 'owned_atlas_history': copy.deepcopy(self.history96), 'recent_error_types': [e.get('error_type') for e in list(self.entries.values()) if e.get('status') == 'failed'][-3:], 'completed_payload_storage': 'disk', 'metadata_limit': 128, 'thermal_workbench_api': 'thermal-workbench50-v1', 'observations_api': 'native-daily-observations-v1', 'heat_island_api': 'ghsl-centre-rural-equal-area-terrain-native-v3', 'active': bool(self.active), 'active_queries': len(self.active), 'queued': self.queue.qsize() + self.supplement_queue.qsize() + self.atlas_queue.qsize(), 'primary_queued': self.queue.qsize(), 'supplement_queued': self.supplement_queue.qsize(), 'atlas_queued': self.atlas_queue.qsize(), 'atlas_durable_intermediates': True, 'atlas_raster_revision': 'national-local-rural-reference82-v1', 'persistent': True}
 
 def register_query_jobs(app, check_token, run_gee, download_map):
     from fastapi import Depends, HTTPException
