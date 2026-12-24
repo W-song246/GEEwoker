@@ -239,6 +239,7 @@ def _native_view63(query, factor, d, scope):
         dataset = 'JRC/GHSL/P2023A/' + ('GHS_POP' if is_population else 'GHS_BUILT_S')
         band = 'population_count' if is_population else 'built_surface'
         raw = ee.Image(dataset + '/' + str(epoch)).select(band)
+        raw = raw.updateMask(raw.gte(0))  # Negative population/built values are invalid, not zero.
         image = raw.divide(ee.Image.pixelArea()).multiply(1000000.0 if is_population else 1).rename(factor).setDefaultProjection(raw.projection())
         source = {'id': factor, 'title': 'GHSL 估算人口密度背景' if is_population else 'GHSL 建成地表面积占比', 'dataset': dataset, 'year': epoch, 'resolution_m': 100, 'quality': '原始100m背景；人数/像元面积转换为人/km²' if is_population else '建成面积m²/原网格面积；显示原始100m网格', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/' + dataset.replace('/', '_')}
     elif factor == 'gdp_density_ppp_km2':
