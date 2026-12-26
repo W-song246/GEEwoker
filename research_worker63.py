@@ -332,6 +332,7 @@ def _landsat63(query):
 def heat50_layer63(query, download_map):
     began = time.monotonic()
     factor = getattr(query, 'factor', 'suhi_c')
+    if factor=='population_exposure39':return population_exposure39(query,download_map)
     product = getattr(query, 'product', 'modis')
     display = getattr(query, 'display', 'local')
     if factor not in PALETTES63 and factor != 'mndwi':
@@ -456,3 +457,57 @@ def heat50_point27(query, download_map=None):
 
 def classify_suhi28(image):
     return image.gte(0).add(image.gte(1)).add(image.gte(2)).updateMask(image.mask())
+
+
+
+def population_exposure39(query, download_map):
+    """Population-conserving overlay on the actual MODIS grid, using GHSL baseline counts."""
+    began=time.monotonic()
+    if getattr(query,'product','modis')!='modis':
+        raise HTTPException(422,'人口热暴露使用MODIS连续观测网格。')
+    d=_heat_envelope50(query,'heat50_layer63')
+    feature,_=city.city_boundary(query.city,query.district)
+    scope=ee.Geometry(feature['geometry'])
+    heat,sources,dates,_=_native_view63(query,'suhi_c',d,scope)
+    if len(dates)<3:
+        raise HTTPException(422,'人口热暴露至少需要3个城郊共同有效观测日期。')
+    heat=heat.select('suhi_c').clip(scope)
+    projection=heat.projection()
+    epoch=d['reference']['epoch']
+    raw=ee.Image('JRC/GHSL/P2023A/GHS_POP/'+str(epoch)).select('population_count')
+    raw=raw.updateMask(raw.gte(0))
+    # Aggregate persons per square metre by overlap area, then recover persons
+    # on the temperature grid. Mask incomplete population coverage explicitly.
+    density=raw.divide(ee.Image.pixelArea()).setDefaultProjection(raw.projection())
+    aligned=density.reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(projection)
+    coverage=raw.mask().unmask(0).setDefaultProjection(raw.projection()).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096).reproject(projection)
+    eligible=coverage.gte(.99).And(heat.mask())
+    population=aligned.multiply(ee.Image.pixelArea()).updateMask(eligible).rename('population')
+    threshold=float(getattr(query,'frequency_threshold27',2.))
+    hot=heat.gte(threshold)
+    dense=aligned.multiply(1e6).gte(3000)
+    overlay=hot.add(dense.multiply(2)).updateMask(eligible).rename('value')
+    stack=population.addBands(population.updateMask(hot).rename('exposed_population')).addBands(population.updateMask(hot.And(dense)).rename('priority_population')).addBands(ee.Image.pixelArea().updateMask(eligible).rename('valid_area_m2')).addBands(ee.Image.pixelArea().updateMask(heat.mask()).rename('thermal_area_m2'))
+    from homepage_gee import canonical_children
+    children=canonical_children(d['boundary_code']) if not query.district else []
+    districts=[ee.Feature(v['geometry'],{'code':str(v.get('properties',{}).get('adcode','')),'name':v.get('properties',{}).get('name','')}) for v in children[:64] if v.get('geometry')]
+    options={'geometry':scope,'crs':projection,'maxPixels':20000000,'tileScale':4}
+    requests={'totals':stack.reduceRegion(reducer=ee.Reducer.sum(),**options),'classes':overlay.reduceRegion(reducer=ee.Reducer.frequencyHistogram().unweighted(),**options),'bounds':scope.bounds(1).coordinates()}
+    if districts:
+        requests['districts']=stack.reduceRegions(collection=ee.FeatureCollection(districts),reducer=ee.Reducer.sum(),crs=projection,tileScale=4).map(lambda f:ee.Feature(None,f.toDictionary())).toList(64)
+    packed=ee.Dictionary(requests).getInfo()
+    totals=packed['totals']; valid=totals.get('population')
+    if valid is None or not totals.get('valid_area_m2'):
+        raise HTTPException(422,'当前热观测与人口背景没有共同完整覆盖网格。')
+    exposed=totals.get('exposed_population') or 0
+    metrics={'population_year':epoch,'heat_threshold_c':threshold,'dense_threshold_people_km2':3000,'valid_population':valid,'exposed_population':exposed,'exposed_fraction':exposed/valid if valid>0 else None,'priority_population':totals.get('priority_population') or 0,'valid_area_m2':totals['valid_area_m2'],'thermal_area_m2':totals.get('thermal_area_m2'),'coverage_fraction':totals['valid_area_m2']/totals['thermal_area_m2'] if totals.get('thermal_area_m2') else None,'districts':[],'vulnerability_status':'total_population_only','definition':'研究时段平均地表热岛强度达到自定义阈值的有效网格内GHSL基线估计人口；分母为热观测与人口共同有效覆盖范围内的基线估计人口','population_alignment':'原始人口数先转为单位面积人数，按面积加权聚合到MODIS原生网格，再乘目标网格实际面积；边界统计按交叠面积加权；人口覆盖不足99%的温度网格排除','application':'历史人口热暴露与空间治理优先区；分年龄脆弱性及气象预报数据尚未接入'}
+    for item in packed.get('districts',[]):
+        row=item.get('properties',{});total=row.get('population');value=row.get('exposed_population') or 0
+        metrics['districts'].append({'code':row.get('code'),'name':row.get('name'),'valid_population':total,'exposed_population':value,'exposed_fraction':value/total if total and total>0 else None,'priority_population':row.get('priority_population') or 0})
+    metrics['districts'].sort(key=lambda r:r['exposed_population'],reverse=True)
+    palette=['dce9ec','e8a657','8397b6','b84948']
+    png=download_map(overlay,scope,palette=palette,minimum=0,maximum=3,white_background=False)
+    coords=packed['bounds'][0];bounds=[[min(v[1] for v in coords),min(v[0] for v in coords)],[max(v[1] for v in coords),max(v[0] for v in coords)]]
+    source={'id':'population_density_km2','title':'GHSL估算人口背景','dataset':'JRC/GHSL/P2023A/GHS_POP','year':epoch,'resolution_m':100,'quality':'使用观测年前已发布的历史基线；负值及缺测保留掩膜；人数按面积守恒聚合','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_POP'}
+    count=sum((packed.get('classes',{}).get('value',{}) or {}).values())
+    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision')},'operation':'heat50_layer63','source_mode':'live','status':'ready','factor':'population_exposure39','product':'modis','display':getattr(query,'display','fixed'),'thermal_period':query.thermal_period,'background':False,'dates':dates,'sources':sources+[source],'bounds':bounds,'map_png_base64':png,'exposure39':metrics,'distribution':{'value_count':count,'value_min':0,'value_max':3},'map_scale':{'minimum':0,'maximum':3,'unit':'叠加类别','palette':palette,'mode':'classes','classes':['低热岛／低人口密度','高热岛／低人口密度','低热岛／高人口密度','高热岛／高人口密度'],'rule':'地表热岛阈值 '+str(threshold)+'℃；人口密度阈值3000人/km²；阈值用于研究筛选'},'elapsed_seconds':round(time.monotonic()-began,3)}
