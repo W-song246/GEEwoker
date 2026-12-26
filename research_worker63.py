@@ -31,7 +31,12 @@ def _statistics63(query):
             age = time.time() - path.stat().st_mtime
             lifetime = 90 * 86400 if clean.end < date.today().replace(day=1) else 6 * 3600
             revision = n.RING_HEAT50 if clean.reference == 'ring' else n.HEAT_REVISION49
-            if 0 <= age <= lifetime and saved.get('source_mode') == 'live' and (saved.get('boundary_revision') == n.BOUNDARY_REVISION) and (saved.get('method_revision') == revision) and (saved.get('city') == clean.city) and (saved.get('district') == clean.district) and (saved.get('start') == clean.start.isoformat()) and (saved.get('end') == clean.end.isoformat()):
+            if (0 <= age <= lifetime and saved.get('source_mode') == 'live'
+                    and saved.get('boundary_revision') == n.BOUNDARY_REVISION
+                    and saved.get('method_revision') == revision
+                    and saved.get('statistics_revision') == n.FAST_HEAT50
+                    and saved.get('city') == clean.city and saved.get('district') == clean.district
+                    and saved.get('start') == clean.start.isoformat() and saved.get('end') == clean.end.isoformat()):
                 return {**saved, 'shared_statistics_cache': True}
         except (OSError, ValueError, TypeError):
             pass
@@ -87,7 +92,7 @@ def _build_stack63(query):
         raise HTTPException(422, '所选昼夜时段没有城郊共同有效日期，无法配对热岛因子。')
     references = ee.Dictionary({r['date']: r['rural_c'] for r in valid})
     dates = [r['date'] for r in valid]
-    observed = _heat_collection50(query, extent).map(lambda im: im.set('research_date63', im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('research_date63', dates))
+    observed = _heat_collection50(query, extent, statistics=stats).map(lambda im: im.set('research_date63', im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('research_date63', dates))
     lst = observed.select(period)
     mean = lst.mean().rename('lst_c').setDefaultProjection(projection)
     suhi = observed.map(lambda im: im.select(period).subtract(ee.Number(references.get(im.date().format('YYYY-MM-dd')))).rename('suhi_c').toFloat()).mean().setDefaultProjection(projection)
@@ -154,7 +159,7 @@ def _build_stack63(query):
     if gdp is not None:
         display_stack = display_stack.addBands(gdp)
     stack = stack.addBands(ee.Image.pixelLonLat()).addBands(ee.Image.pixelCoordinates(projection).rename(['grid_x', 'grid_y'])).clipToCollection(zones)
-    sources = [{'id': 'lst_c', 'title': 'MOD11A1 日地表温度', 'dataset': city.DATASET, 'resolution_m': 1000, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1', 'quality': 'QC mandatory=0；误差等级≤2K；时段有效天数≥20%'}, {'id': 'ndvi', 'title': 'MOD13Q1 植被指数', 'dataset': 'MODIS/061/MOD13Q1', 'resolution_m': 250, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD13Q1', 'quality': 'SummaryQA=0；16天合成，与查询时段重叠的记录'}, {'id': 'ndbi', 'title': 'MOD09A1 建成区光谱指数', 'dataset': 'MODIS/061/MOD09A1', 'resolution_m': 500, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD09A1', 'quality': '清空、无阴影/卷云/雪；NIR/SWIR最高质量；(SWIR−NIR)/(SWIR+NIR)'}, {'id': 'albedo', 'title': 'MCD43A3 短波白天空反照率', 'dataset': 'MODIS/061/MCD43A3', 'resolution_m': 500, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD43A3', 'quality': '完整BRDF反演；以记录日期为中心的16天窗口，仅用于回顾性因子分析'}, {'id': 'landcover', 'title': 'MCD12Q1 地表覆盖分类', 'dataset': 'MODIS/061/MCD12Q1', 'year': landyear, 'resolution_m': 500, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD12Q1', 'quality': '森林1—5类、建成13类、水体17类；分类面积占比，不等于精确不透水面/建筑密度'}, {'id': 'terrain', 'title': 'SRTM 高程与坡度', 'dataset': 'USGS/SRTMGL1_003', 'resolution_m': 30, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003', 'quality': '原始高程与推导坡度按面积聚合'}]
+    sources = [{'id': 'lst_c', 'title': 'MOD11A1 日地表温度', 'dataset': city.DATASET, 'resolution_m': 1000, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1', 'quality': n.HEAT_QUALITY_TEXT40 + '；网格覆盖至少20%的共同有效日期'}, {'id': 'ndvi', 'title': 'MOD13Q1 植被指数', 'dataset': 'MODIS/061/MOD13Q1', 'resolution_m': 250, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD13Q1', 'quality': 'SummaryQA=0；16天合成，与查询时段重叠的记录'}, {'id': 'ndbi', 'title': 'MOD09A1 建成区光谱指数', 'dataset': 'MODIS/061/MOD09A1', 'resolution_m': 500, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD09A1', 'quality': '清空、无阴影/卷云/雪；NIR/SWIR最高质量；(SWIR−NIR)/(SWIR+NIR)'}, {'id': 'albedo', 'title': 'MCD43A3 短波白天空反照率', 'dataset': 'MODIS/061/MCD43A3', 'resolution_m': 500, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD43A3', 'quality': '完整BRDF反演；以记录日期为中心的16天窗口，仅用于回顾性因子分析'}, {'id': 'landcover', 'title': 'MCD12Q1 地表覆盖分类', 'dataset': 'MODIS/061/MCD12Q1', 'year': landyear, 'resolution_m': 500, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD12Q1', 'quality': '森林1—5类、建成13类、水体17类；分类面积占比，不等于精确不透水面/建筑密度'}, {'id': 'terrain', 'title': 'SRTM 高程与坡度', 'dataset': 'USGS/SRTMGL1_003', 'resolution_m': 30, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003', 'quality': '原始高程与推导坡度按面积聚合'}]
     sources.extend([{'id': 'built_surface_fraction', 'title': 'GHSL 建成地表面积占比基线', 'dataset': 'JRC/GHSL/P2023A/GHS_BUILT_S', 'year': geo['epoch'], 'resolution_m': 100, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_BUILT_S', 'quality': '建成面积m²除以原网格面积，再按面积聚合；使用' + str(geo['epoch']) + '年基线，未使用2025/2030外推'}, {'id': 'population_density_km2', 'title': 'GHSL 估算人口密度背景', 'dataset': 'JRC/GHSL/P2023A/GHS_POP', 'year': geo['epoch'], 'resolution_m': 100, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_POP', 'quality': '原网格人数除以原网格面积，转为人/km²后面积加权聚合；' + str(geo['epoch']) + '年估算基线，不将抽样密度相加为总人数'}])
     sources.append({'id': 'building_height_m', 'title': 'GHSL 网格平均建筑高度', 'dataset': 'JRC/GHSL/P2023A/GHS_BUILT_H', 'year': 2018, 'resolution_m': 100, 'unit': 'm', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_BUILT_H', 'quality': '网格平均建筑高度；按面积聚合到温度原生网格'})
     sources.append(gdp_source)
@@ -196,7 +201,7 @@ def _native_view63(query, factor, d, scope):
         source = {'id': factor, 'title': title, 'dataset': dataset, 'resolution_m': resolution, 'unit': UNITS63[factor], 'quality': quality, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/' + dataset.replace('/', '_')}
         dates = collection.map(lambda im: im.set('source_date63', im.date().format('YYYY-MM-dd'))).aggregate_array('source_date63').getInfo()
         return (image, [source], dates, False)
-    if factor in ('suhi_c', 'lst_c', 'uhi_frequency27'):
+    if factor in ('suhi_c','lst_c','uhi_frequency27'):
         stats = _statistics63(query)
         period = getattr(query, 'thermal_period', 'day')
         valid = [r for r in stats['night_daily' if period == 'night' else 'daily'] if r['paired_valid']]
@@ -205,19 +210,19 @@ def _native_view63(query, factor, d, scope):
         dates = [r['date'] for r in valid]
         refs = ee.Dictionary({r['date']: r['rural_c'] for r in valid})
         projection = ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection()
-        observations = _heat_collection50(query, scope).map(lambda im: im.set('date63', im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('date63', dates))
+        observations = _heat_collection50(query, scope, statistics=stats).map(lambda im: im.set('date63', im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('date63', dates))
         temperature = observations.select(period)
         image = observations.map(lambda im: im.select(period).subtract(ee.Number(refs.get(im.date().format('YYYY-MM-dd')))).rename('suhi_c').toFloat()).mean() if factor == 'suhi_c' else temperature.mean().rename('lst_c')
-        if factor == 'uhi_frequency27':
-            threshold = float(getattr(query, 'frequency_threshold27', 1.0))
-            minimum = int(getattr(query, 'minimum_observations27', 3))
-            differences = observations.map(lambda im: im.select(period).subtract(ee.Number(refs.get(im.date().format('YYYY-MM-dd')))).rename('uhi').toFloat())
-            count = differences.count()
-            image = differences.map(lambda im: im.gt(threshold)).sum().divide(count).multiply(100).updateMask(count.gte(minimum)).rename(factor)
-            image = image.setDefaultProjection(projection)
+        if factor=='uhi_frequency27':
+            threshold=float(getattr(query,'frequency_threshold27',1.))
+            minimum=int(getattr(query,'minimum_observations27',3))
+            differences=observations.map(lambda im:im.select(period).subtract(ee.Number(refs.get(im.date().format('YYYY-MM-dd')))).rename('uhi').toFloat())
+            count=differences.count()
+            image=differences.map(lambda im:im.gt(threshold)).sum().divide(count).multiply(100).updateMask(count.gte(minimum)).rename(factor)
+            image=image.setDefaultProjection(projection)
         else:
             image = image.setDefaultProjection(projection).updateMask(temperature.count().gte(max(1, math.ceil(len(dates) * 0.2))))
-        return (image, [{'id': factor, 'title': 'MOD11A1 同日城郊参考的地表热岛' if factor == 'suhi_c' else 'MOD11A1 地表温度', 'dataset': city.DATASET, 'resolution_m': 1000, 'unit': '%' if factor == 'uhi_frequency27' else '℃', 'quality': '阈值>' + str(getattr(query, 'frequency_threshold27', 1.0)) + '℃；每个网格至少' + str(getattr(query, 'minimum_observations27', 3)) + '次有效观测；分母为本网格有效观测次数' if factor == 'uhi_frequency27' else '城郊共同有效日期；每个显示网格至少覆盖20%的共同有效日期', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'}], dates, False)
+        return (image, [{'id': factor, 'title': 'MOD11A1 同日城郊参考的地表热岛' if factor == 'suhi_c' else 'MOD11A1 地表温度', 'dataset': city.DATASET, 'resolution_m': 1000, 'unit': '%' if factor=='uhi_frequency27' else '℃', 'quality': ('阈值>'+str(getattr(query,'frequency_threshold27',1.))+'℃；每个网格至少'+str(getattr(query,'minimum_observations27',3))+'次有效观测；分母为本网格有效观测次数') if factor=='uhi_frequency27' else n.HEAT_QUALITY_TEXT40 + '；每个显示网格至少覆盖20%的共同有效日期', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'}], dates, False)
     if factor in ('tree_fraction', 'built_fraction', 'water_fraction'):
         if query.start.year < 2001:
             raise HTTPException(422, 'MCD12Q1地表覆盖从2001年开始；本时段该专题不可用，其余专题继续显示。')
@@ -254,8 +259,11 @@ def _native_view63(query, factor, d, scope):
 def heat50_factors63(query, download_map=None):
     began = time.monotonic()
     d, stack, _, extent, area, projection = stack63(query)
-    stack = stack.addBands(ee.Image.pixelArea().rename('cell_area_m2').setDefaultProjection(projection))
-    target = ['lst_c', 'suhi_c', 'longitude', 'latitude', 'grid_x', 'grid_y', 'cell_area_m2']
+    # Choose the original MODIS cells once, before evaluating fine-resolution
+    # predictor bands. Sampling the entire multi-resolution stack over the
+    # whole city inflated the working tiles for long date ranges.
+    stack=stack.addBands(ee.Image.pixelArea().rename('cell_area_m2').setDefaultProjection(projection))
+    target = ['lst_c', 'suhi_c', 'longitude', 'latitude', 'grid_x', 'grid_y','cell_area_m2']
     raw = stack.select(target).sample(region=extent, projection=projection, numPixels=2400, seed=5011, dropNulls=False, tileScale=8, geometries=False).getInfo()
     rows = []
     for feature in raw['features']:
@@ -264,16 +272,21 @@ def heat50_factors63(query, download_map=None):
             rows.append({k: v for k, v in p.items() if isinstance(v, (int, float)) and math.isfinite(v)})
     if not rows:
         raise HTTPException(422, '本时段没有有效热岛网格样本。')
+    # All groups use identical pixel centers and a left join. A missing
+    # predictor never drops an otherwise valid thermal observation or turns
+    # into a fabricated zero. The transport sentinel is discarded here.
     points = ee.FeatureCollection([ee.Feature(ee.Geometry.Point([r['longitude'], r['latitude']]), {'sample_id63': i}) for i, r in enumerate(rows)])
-    sentinel = -1e+30
+    sentinel = -1e30
     features = list(d['features'])
 
     def sample_group(names):
         try:
+            # Cast before unmask: integer predictor bands otherwise clamp
+            # -1e30 to an int64 minimum, which looks finite downstream.
             image = stack.select(names).toDouble().unmask(sentinel, sameFootprint=False)
             sampled = image.sampleRegions(collection=points, properties=['sample_id63'], projection=projection, tileScale=16, geometries=False).getInfo()
         except ee.EEException as error:
-            if len(names) > 1 and any((s in str(error).lower() for s in ('memory', 'capacity', 'timeout', 'timed out'))):
+            if len(names) > 1 and any(s in str(error).lower() for s in ('memory', 'capacity', 'timeout', 'timed out')):
                 middle = len(names) // 2
                 sample_group(names[:middle])
                 sample_group(names[middle:])
@@ -284,12 +297,13 @@ def heat50_factors63(query, download_map=None):
             index = int(props['sample_id63'])
             for name in names:
                 value = props.get(name)
-                if isinstance(value, (int, float)) and math.isfinite(value) and (value > -1e+29):
+                if isinstance(value, (int, float)) and math.isfinite(value) and value > -1e29:
                     rows[index][name] = value
+
     for index in range(0, len(features), 3):
         sample_group(features[index:index + 3])
     d['sampling'].update(execution='fixed-native-cells-factor-batches-v5-double', group_size=3, missing='每个因子在同一批原生温度网格独立取值；缺测仍为空，不删除其他有效因子的样本。')
-    return {**{k: v for k, v in d.items() if k not in ('reference', 'urban_feature', 'rural_feature', 'geometry')}, 'operation': 'heat50_factors63', 'source_mode': 'live', 'status': 'ready', 'rows': rows, 'sample_count': len(rows), 'target': 'suhi_c', 'elapsed_seconds': round(time.monotonic() - began, 3)}
+    return {**{k: v for k, v in d.items() if k not in ('reference', 'urban_feature', 'rural_feature', 'geometry')}, 'operation': 'heat50_factors63', 'observation_quality_revision': n.FAST_HEAT50, 'source_mode': 'live', 'status': 'ready', 'rows': rows, 'sample_count': len(rows), 'target': 'suhi_c', 'elapsed_seconds': round(time.monotonic() - began, 3)}
 
 def _landsat63(query):
     if query.start.year < 2013:
@@ -346,7 +360,7 @@ def heat50_layer63(query, download_map):
     else:
         feature, filename = city.city_boundary(query.city, query.district)
         scope = ee.Geometry(feature['geometry'])
-        if factor in ('suhi_c', 'lst_c', 'uhi_frequency27'):
+        if factor in ('suhi_c','lst_c','uhi_frequency27'):
             d = _heat_envelope50(query, 'heat50_layer63')
         else:
             city.validate_period(query)
@@ -356,42 +370,39 @@ def heat50_layer63(query, download_map):
     image = bands.select(factor).clip(scope).rename('value')
     if factor not in ('suhi_c', 'lst_c'):
         projection = bands.select(factor).projection()
-    reducer = ee.Reducer.percentile([2, 50, 98]).combine(ee.Reducer.minMax(), sharedInputs=True).combine(ee.Reducer.mean(), sharedInputs=True).combine(ee.Reducer.stdDev(), sharedInputs=True).combine(ee.Reducer.histogram(maxBuckets=32), sharedInputs=True).combine(ee.Reducer.count(), sharedInputs=True).unweighted()
-    distribution_request = image.reduceRegion(reducer=reducer, geometry=scope, crs=projection, maxPixels=30000000, tileScale=4)
+    reducer=ee.Reducer.percentile([2,50,98]).combine(ee.Reducer.minMax(),sharedInputs=True).combine(ee.Reducer.mean(),sharedInputs=True).combine(ee.Reducer.stdDev(),sharedInputs=True).combine(ee.Reducer.histogram(maxBuckets=32),sharedInputs=True).combine(ee.Reducer.count(),sharedInputs=True).unweighted()
+    distribution_request=image.reduceRegion(reducer=reducer,geometry=scope,crs=projection,maxPixels=30000000,tileScale=4)
     from homepage_gee import canonical_children
-    children = canonical_children(d['boundary_code']) if not query.district and factor in ('suhi_c', 'uhi_frequency27') else []
-    district_features = [ee.Feature(v['geometry'], {'code': str(v['properties'].get('adcode', '')), 'name': v['properties'].get('name', '')}) for v in children[:64] if v.get('geometry')]
-    district_summary = []
-    grid_summary = {}
-    if factor == 'suhi_c' and product == 'modis':
-        area = ee.Image.pixelArea().updateMask(image.mask()).setDefaultProjection(projection)
-        classes = {'cold': image.lt(0), 'weak': image.gte(0).And(image.lt(1)), 'moderate': image.gte(1).And(image.lt(2)), 'strong': image.gte(2)}
-        areas = area.rename('valid')
-        counts = image.rename('valid')
-        for name, condition in classes.items():
-            areas = areas.addBands(area.updateMask(condition).rename(name))
-            counts = counts.addBands(image.updateMask(condition).rename(name))
-        requests27 = {'scope_area_m2': scope.area(1), 'distribution': distribution_request, 'areas': areas.reduceRegion(reducer=ee.Reducer.sum(), geometry=scope, crs=projection, maxPixels=30000000, tileScale=4), 'counts': counts.reduceRegion(reducer=ee.Reducer.count(), geometry=scope, crs=projection, maxPixels=30000000, tileScale=4)}
+    children=canonical_children(d['boundary_code']) if not query.district and factor in ('suhi_c','uhi_frequency27') else []
+    district_features=[ee.Feature(v['geometry'],{'code':str(v['properties'].get('adcode','')),'name':v['properties'].get('name','')}) for v in children[:64] if v.get('geometry')]
+    district_summary=[]
+
+    grid_summary={}
+    if factor=='suhi_c' and product=='modis':
+        area=ee.Image.pixelArea().updateMask(image.mask()).setDefaultProjection(projection)
+        classes={'cold':image.lt(0),'weak':image.gte(0).And(image.lt(1)),'moderate':image.gte(1).And(image.lt(2)),'strong':image.gte(2)}
+        areas=area.rename('valid')
+        counts=image.rename('valid')
+        for name,condition in classes.items():
+            areas=areas.addBands(area.updateMask(condition).rename(name))
+            counts=counts.addBands(image.updateMask(condition).rename(name))
+        requests27={'scope_area_m2':scope.area(1),'distribution':distribution_request,'areas':areas.reduceRegion(reducer=ee.Reducer.sum(),geometry=scope,crs=projection,maxPixels=30000000,tileScale=4),'counts':counts.reduceRegion(reducer=ee.Reducer.count(),geometry=scope,crs=projection,maxPixels=30000000,tileScale=4)}
         if district_features:
-            district_reducer = ee.Reducer.mean().combine(ee.Reducer.percentile([25, 50, 75]), sharedInputs=True).combine(ee.Reducer.minMax(), sharedInputs=True).combine(ee.Reducer.count(), sharedInputs=True).unweighted()
-            requests27['districts'] = image.reduceRegions(collection=ee.FeatureCollection(district_features), reducer=district_reducer, crs=projection, tileScale=4).map(lambda f: ee.Feature(None, f.toDictionary())).toList(64)
-        requests27['district_areas'] = areas.reduceRegions(collection=ee.FeatureCollection(district_features), reducer=ee.Reducer.sum(), crs=projection, tileScale=4).map(lambda f: ee.Feature(None, f.toDictionary())).toList(64)
-        packed = ee.Dictionary(requests27).getInfo()
-        for item in packed.get('districts', []):
-            v = item.get('properties', item)
-            ar = next((a.get('properties', a) for a in packed.get('district_areas', []) if a.get('properties', a).get('code') == v.get('code')), {})
-            denominator = ar.get('valid') or 0
-            district_summary.append({'code': v.get('code'), 'name': v.get('name'), 'mean_c': v.get('mean', v.get('value_mean')), 'count': v.get('count', v.get('value_count')) or 0, 'minimum_c': v.get('min', v.get('value_min')), 'maximum_c': v.get('max', v.get('value_max')), 'q25_c': v.get('p25', v.get('value_p25')), 'median_c': v.get('p50', v.get('value_p50')), 'q75_c': v.get('p75', v.get('value_p75')), 'strong_area_m2': ar.get('strong') or 0, 'valid_area_m2': denominator, 'strong_fraction': (ar.get('strong') or 0) / denominator if denominator else None, 'definition': '本研究城市整体郊区参考下的区县内有效原生网格分布；不同于各区县单独划城乡参考的城乡温差'})
-        distribution = packed['distribution']
-        den = packed['areas'].get('valid') or 0
-        grid_summary = {'revision': 'native-grid-science27-v2-unweighted-counts', 'distribution_weighting': '原生网格按中心点、等权统计；面积另用pixelArea与边界交集加权', 'population': '研究范围内原生MODIS有效网格，非行政区县均值', 'denominator': '有效观测网格与研究范围交集面积；缺测排除', 'scope_area_m2': packed['scope_area_m2'], 'coverage_fraction': den / packed['scope_area_m2'] if packed['scope_area_m2'] else None, 'valid_area_m2': den, 'valid_cells': packed['counts'].get('valid', 0), 'classes': [{'id': name, 'label': label, 'interval': interval, 'area_m2': packed['areas'].get(name) or 0, 'fraction': (packed['areas'].get(name) or 0) / den if den else None, 'cells': packed['counts'].get(name) or 0} for name, label, interval in [('cold', '冷岛', '<0℃'), ('weak', '弱热岛', '0≤ΔT<1℃'), ('moderate', '中热岛', '1≤ΔT<2℃'), ('strong', '强热岛', 'ΔT≥2℃')]], 'classification': '平台研究分级，不表述为国际统一标准', 'districts': district_summary, 'box_sample': '区县内时段平均热岛的原生有效网格，箱体为25/50/75百分位，须端为最小/最大'}
-    elif factor == 'uhi_frequency27' and district_features:
-        frequency_districts = image.reduceRegions(collection=ee.FeatureCollection(district_features), reducer=ee.Reducer.mean().combine(ee.Reducer.count(), sharedInputs=True).unweighted(), crs=projection, tileScale=4).map(lambda f: ee.Feature(None, f.toDictionary())).toList(64)
-        packed = ee.Dictionary({'distribution': distribution_request, 'districts': frequency_districts}).getInfo()
-        distribution = packed['distribution']
-        district_summary = [{'code': v.get('properties', v).get('code'), 'name': v.get('properties', v).get('name'), 'frequency_percent': v.get('properties', v).get('mean', v.get('properties', v).get('value_mean')), 'valid_grid_count': v.get('properties', v).get('count', v.get('properties', v).get('value_count')) or 0, 'definition': '最低有效观测约束后，各网格热岛频率的区县内均值'} for v in packed['districts']]
-    else:
-        distribution = distribution_request.getInfo()
+            district_reducer=ee.Reducer.mean().combine(ee.Reducer.percentile([25,50,75]),sharedInputs=True).combine(ee.Reducer.minMax(),sharedInputs=True).combine(ee.Reducer.count(),sharedInputs=True).unweighted()
+            requests27['districts']=image.reduceRegions(collection=ee.FeatureCollection(district_features),reducer=district_reducer,crs=projection,tileScale=4).map(lambda f:ee.Feature(None,f.toDictionary())).toList(64)
+        requests27['district_areas']=areas.reduceRegions(collection=ee.FeatureCollection(district_features),reducer=ee.Reducer.sum(),crs=projection,tileScale=4).map(lambda f:ee.Feature(None,f.toDictionary())).toList(64)
+        packed=ee.Dictionary(requests27).getInfo()
+        for item in packed.get('districts',[]):
+            v=item.get('properties',item);ar=next((a.get('properties',a) for a in packed.get('district_areas',[]) if a.get('properties',a).get('code')==v.get('code')),{});denominator=ar.get('valid') or 0
+            district_summary.append({'code':v.get('code'),'name':v.get('name'),'mean_c':v.get('mean',v.get('value_mean')),'count':v.get('count',v.get('value_count')) or 0,'minimum_c':v.get('min',v.get('value_min')),'maximum_c':v.get('max',v.get('value_max')),'q25_c':v.get('p25',v.get('value_p25')),'median_c':v.get('p50',v.get('value_p50')),'q75_c':v.get('p75',v.get('value_p75')),'strong_area_m2':ar.get('strong') or 0,'valid_area_m2':denominator,'strong_fraction':(ar.get('strong') or 0)/denominator if denominator else None,'definition':'本研究城市整体郊区参考下的区县内有效原生网格分布；不同于各区县单独划城乡参考的城乡温差'})
+
+        distribution=packed['distribution'];den=packed['areas'].get('valid') or 0
+        grid_summary={'revision':'native-grid-science27-v2-unweighted-counts','distribution_weighting':'原生网格按中心点、等权统计；面积另用pixelArea与边界交集加权','population':'研究范围内原生MODIS有效网格，非行政区县均值','denominator':'有效观测网格与研究范围交集面积；缺测排除','scope_area_m2':packed['scope_area_m2'],'coverage_fraction':den/packed['scope_area_m2'] if packed['scope_area_m2'] else None,'valid_area_m2':den,'valid_cells':packed['counts'].get('valid',0),'classes':[{'id':name,'label':label,'interval':interval,'area_m2':packed['areas'].get(name) or 0,'fraction':(packed['areas'].get(name) or 0)/den if den else None,'cells':packed['counts'].get(name) or 0} for name,label,interval in [('cold','冷岛','<0℃'),('weak','弱热岛','0≤ΔT<1℃'),('moderate','中热岛','1≤ΔT<2℃'),('strong','强热岛','ΔT≥2℃')]],'classification':'平台研究分级，不表述为国际统一标准','districts':district_summary,'box_sample':'区县内时段平均热岛的原生有效网格，箱体为25/50/75百分位，须端为最小/最大'}
+    elif factor=='uhi_frequency27' and district_features:
+        frequency_districts=image.reduceRegions(collection=ee.FeatureCollection(district_features),reducer=ee.Reducer.mean().combine(ee.Reducer.count(),sharedInputs=True).unweighted(),crs=projection,tileScale=4).map(lambda f:ee.Feature(None,f.toDictionary())).toList(64)
+        packed=ee.Dictionary({'distribution':distribution_request,'districts':frequency_districts}).getInfo();distribution=packed['distribution']
+        district_summary=[{'code':v.get('properties',v).get('code'),'name':v.get('properties',v).get('name'),'frequency_percent':v.get('properties',v).get('mean',v.get('properties',v).get('value_mean')),'valid_grid_count':v.get('properties',v).get('count',v.get('properties',v).get('value_count')) or 0,'definition':'最低有效观测约束后，各网格热岛频率的区县内均值'} for v in packed['districts']]
+    else:distribution=distribution_request.getInfo()
     if not distribution.get('value_count'):
         raise HTTPException(422, '所选因子在当前研究范围没有有效像元。')
     low = distribution.get('value_p2')
@@ -399,8 +410,8 @@ def heat50_layer63(query, download_map):
     categorical = factor in ('tree_fraction', 'built_fraction', 'water_fraction')
     if categorical:
         low, high = (0, 1)
-    elif factor == 'uhi_frequency27':
-        low, high = (0, 100)
+    elif factor=='uhi_frequency27':
+        low,high=0,100
     elif display == 'fixed':
         low, high = FIXED63.get(factor, [-1, 1])
     elif factor == 'suhi_c':
@@ -438,21 +449,17 @@ def heat50_layer63(query, download_map):
     coords = scope.bounds(1).coordinates().getInfo()[0]
     bounds = [[min((x[1] for x in coords)), min((x[0] for x in coords))], [max((x[1] for x in coords)), max((x[0] for x in coords))]]
     source_id = 'landcover' if factor in ('tree_fraction', 'built_fraction', 'water_fraction') else 'terrain' if factor in ('elevation_m', 'slope_deg') else 'lst_c' if factor == 'suhi_c' else factor
-    return {**{k: d[k] for k in ('schema', 'dataset', 'metric', 'city', 'district', 'start', 'end', 'boundary_revision', 'boundary_code', 'boundary_geometry_sha256', 'method_revision')}, 'operation': 'heat50_layer63', 'source_mode': 'live', 'status': 'ready', 'map_png_base64': png, 'bounds': bounds, 'factor': factor, 'product': product, 'background': background, 'thermal_period': getattr(query, 'thermal_period', 'day'), 'display': display, 'dates': dates, 'sources': sources, 'distribution': distribution, 'district_frequency27': district_summary if factor == 'uhi_frequency27' else None, 'grid_summary27': grid_summary, 'frequency_parameters27': {'revision': 'frequency27-v2-float', 'threshold_c': float(getattr(query, 'frequency_threshold27', 1.0)), 'minimum_observations': int(getattr(query, 'minimum_observations27', 3)), 'definition': '逐网格热岛强度超过阈值的有效观测次数÷该网格有效观测总次数；频率不代表连续持续天数'} if factor == 'uhi_frequency27' else None, 'map_scale': {'minimum': low, 'maximum': high, 'unit': '等级' if display=='grades' else UNITS63.get(factor, 'MNDWI'), 'palette': palette, 'mode': display, 'transform': transform, 'classes':['冷岛 <0℃','弱热岛 0–<1℃','中热岛 1–<2℃','强热岛 ≥2℃'] if display=='grades' else None,'rule': '原生热岛网格按0、1、2℃分级；缺测保持掩膜' if display=='grades' else '统一色标' if display == 'fixed' else '高对比专题；人口、GDP与建筑高度采用log(1+x)色阶，原始单位和数值保留' if transform == 'log1p' else '原始分类值0与1；不进行连续值插值' if categorical else '本区有效像元2—98百分位显示增强；' + ('热岛温差以0为中心；' if factor == 'suhi_c' else '') + '超出显示范围饱和着色，原始数值保留'}, 'elapsed_seconds': round(time.monotonic() - began, 3)}
+    return {**{k: d[k] for k in ('schema', 'dataset', 'metric', 'city', 'district', 'start', 'end', 'boundary_revision', 'boundary_code', 'boundary_geometry_sha256', 'method_revision')}, 'operation': 'heat50_layer63', 'observation_quality_revision': n.FAST_HEAT50, 'source_mode': 'live', 'status': 'ready', 'map_png_base64': png, 'bounds': bounds, 'factor': factor, 'product': product, 'background': background, 'thermal_period': getattr(query, 'thermal_period', 'day'), 'display': display, 'dates': dates, 'sources': sources, 'distribution': distribution,'district_frequency27':district_summary if factor=='uhi_frequency27' else None,'grid_summary27':grid_summary,'frequency_parameters27':{'revision':'frequency27-v2-float','threshold_c':float(getattr(query,'frequency_threshold27',1.)),'minimum_observations':int(getattr(query,'minimum_observations27',3)),'definition':'逐网格热岛强度超过阈值的有效观测次数÷该网格有效观测总次数；频率不代表连续持续天数'} if factor=='uhi_frequency27' else None, 'map_scale': {'minimum': low, 'maximum': high, 'unit': '等级' if display=='grades' else UNITS63.get(factor, 'MNDWI'), 'palette': palette, 'mode': display, 'transform': transform, 'classes':['冷岛 <0℃','弱热岛 0–<1℃','中热岛 1–<2℃','强热岛 ≥2℃'] if display=='grades' else None,'rule': '原生热岛网格按0、1、2℃分级；缺测保持掩膜' if display=='grades' else '统一色标' if display == 'fixed' else '高对比专题；人口、GDP与建筑高度采用log(1+x)色阶，原始单位和数值保留' if transform == 'log1p' else '原始分类值0与1；不进行连续值插值' if categorical else '本区有效像元2—98百分位显示增强；' + ('热岛温差以0为中心；' if factor == 'suhi_c' else '') + '超出显示范围饱和着色，原始数值保留'}, 'elapsed_seconds': round(time.monotonic() - began, 3)}
 
-def heat50_point27(query, download_map=None):
-    feature, _ = city.city_boundary(query.city, query.district)
-    scope = ee.Geometry(feature['geometry'])
-    factor = getattr(query, 'factor', 'suhi_c')
-    if factor not in ('suhi_c', 'lst_c', 'uhi_frequency27'):
-        raise HTTPException(422, '该点查询只支持热岛、温度或频率')
-    d = _heat_envelope50(query, 'heat50_point27')
-    image, sources, dates, _ = _native_view63(query, factor, d, scope)
-    point = ee.Geometry.Point([query.point_longitude27, query.point_latitude27])
-    values = ee.Dictionary({'inside': scope.contains(point, 1), 'value': image.clip(scope).reduceRegion(reducer=ee.Reducer.first(), geometry=point, crs=image.projection(), maxPixels=1000)}).getInfo()
-    if not values['inside']:
-        raise HTTPException(422, '点击位置不在本研究行政范围内')
-    return {**{k: d[k] for k in ('schema', 'dataset', 'metric', 'city', 'district', 'start', 'end', 'boundary_revision', 'boundary_code', 'boundary_geometry_sha256', 'method_revision')}, 'operation': 'heat50_point27', 'source_mode': 'live', 'thermal_period': query.thermal_period, 'factor': factor, 'value': values['value'].get(factor), 'longitude': query.point_longitude27, 'latitude': query.point_latitude27, 'unit': UNITS63[factor], 'missing': values['value'].get(factor) is None, 'definition': '点击位置所在原生网格的本研究时段统计，不改变城乡参考区'}
+def heat50_point27(query,download_map=None):
+    feature,_=city.city_boundary(query.city,query.district);scope=ee.Geometry(feature['geometry'])
+    factor=getattr(query,'factor','suhi_c')
+    if factor not in ('suhi_c','lst_c','uhi_frequency27'):raise HTTPException(422,'该点查询只支持热岛、温度或频率')
+    d=_heat_envelope50(query,'heat50_point27');image,sources,dates,_=_native_view63(query,factor,d,scope)
+    point=ee.Geometry.Point([query.point_longitude27,query.point_latitude27])
+    values=ee.Dictionary({'inside':scope.contains(point,1),'value':image.clip(scope).reduceRegion(reducer=ee.Reducer.first(),geometry=point,crs=image.projection(),maxPixels=1000)}).getInfo()
+    if not values['inside']:raise HTTPException(422,'点击位置不在本研究行政范围内')
+    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision')},'operation':'heat50_point27','observation_quality_revision':n.FAST_HEAT50,'source_mode':'live','thermal_period':query.thermal_period,'factor':factor,'value':values['value'].get(factor),'longitude':query.point_longitude27,'latitude':query.point_latitude27,'unit':UNITS63[factor],'missing':values['value'].get(factor) is None,'definition':'点击位置所在原生网格的本研究时段统计，不改变城乡参考区'}
 
 
 def classify_suhi28(image):
@@ -510,4 +517,4 @@ def population_exposure39(query, download_map):
     coords=packed['bounds'][0];bounds=[[min(v[1] for v in coords),min(v[0] for v in coords)],[max(v[1] for v in coords),max(v[0] for v in coords)]]
     source={'id':'population_density_km2','title':'GHSL估算人口背景','dataset':'JRC/GHSL/P2023A/GHS_POP','year':epoch,'resolution_m':100,'quality':'使用观测年前已发布的历史基线；负值及缺测保留掩膜；人数按面积守恒聚合','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_POP'}
     count=sum((packed.get('classes',{}).get('value',{}) or {}).values())
-    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision')},'operation':'heat50_layer63','source_mode':'live','status':'ready','factor':'population_exposure39','product':'modis','display':getattr(query,'display','fixed'),'thermal_period':query.thermal_period,'background':False,'dates':dates,'sources':sources+[source],'bounds':bounds,'map_png_base64':png,'exposure39':metrics,'distribution':{'value_count':count,'value_min':0,'value_max':3},'map_scale':{'minimum':0,'maximum':3,'unit':'叠加类别','palette':palette,'mode':'classes','classes':['低热岛／低人口密度','高热岛／低人口密度','低热岛／高人口密度','高热岛／高人口密度'],'rule':'地表热岛阈值 '+str(threshold)+'℃；人口密度阈值3000人/km²；阈值用于研究筛选'},'elapsed_seconds':round(time.monotonic()-began,3)}
+    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision')},'operation':'heat50_layer63','observation_quality_revision':n.FAST_HEAT50,'source_mode':'live','status':'ready','factor':'population_exposure39','product':'modis','display':getattr(query,'display','fixed'),'thermal_period':query.thermal_period,'background':False,'dates':dates,'sources':sources+[source],'bounds':bounds,'map_png_base64':png,'exposure39':metrics,'distribution':{'value_count':count,'value_min':0,'value_max':3},'map_scale':{'minimum':0,'maximum':3,'unit':'叠加类别','palette':palette,'mode':'classes','classes':['低热岛／低人口密度','高热岛／低人口密度','低热岛／高人口密度','高热岛／高人口密度'],'rule':'地表热岛阈值 '+str(threshold)+'℃；人口密度阈值3000人/km²；阈值用于研究筛选'},'elapsed_seconds':round(time.monotonic()-began,3)}

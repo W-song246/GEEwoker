@@ -159,7 +159,8 @@ import copy,hashlib,json,math,os,time
 from pathlib import Path
 from datetime import timedelta
 
-FAST_HEAT50='native-two-zone-two-band-v3'
+FAST_HEAT50 = 'native-two-zone-two-band-v4-reviewed-fallback'
+HEAT_QUALITY_TEXT40 = 'QC mandatory=0优先；仅原城郊配对失败时，接受mandatory=1且数据质量=0、发射率误差≤0.02、LST误差等级≤2K的实际反演；两区均≥5像元、覆盖率≥20%。'
 RING_HEAT50=HEAT_REVISION49+'|equal-area-ring-v1'
 
 def _heat_geometry50(query,feature):
@@ -227,74 +228,145 @@ def heat50_restore_reference(query,reference):
         path.parent.mkdir(parents=True,exist_ok=True);tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(reference,allow_nan=False),encoding='utf-8');os.replace(tmp,path);_heat_geometries49[key]=copy.deepcopy(reference)
     return {'status':'ready','reference_key':key}
 
-def _heat_collection50(query,extent):
+def _heat_quality_masks40(image, part):
+    qa = image.select('QC_' + part)
+    raw = image.select('LST_' + part + '_1km')
+    mandatory = qa.bitwiseAnd(3)
+    error = qa.rightShift(6).bitwiseAnd(3).lte(1)
+    strict = mandatory.eq(0).And(error)
+    detailed = mandatory.eq(1).And(qa.rightShift(2).bitwiseAnd(3).eq(0)).And(qa.rightShift(4).bitwiseAnd(3).lte(1)).And(error).And(raw.gte(7500))
+    return raw.multiply(0.02).subtract(273.15), strict, strict.Or(detailed)
+
+def _heat_collection50(query, extent, statistics=None, quality_diagnostic=False):
+    # Selection is made per period and date, never by picking pixels from a
+    # different satellite or borrowing another day. All downstream products
+    # obtain the identical recorded quality tier for each valid date.
+    dates = {}
+    for part, field in (('day', 'daily'), ('night', 'night_daily')):
+        dates[part] = ee.List([r['date'] for r in (statistics or {}).get(field, []) if r.get('paired_valid') and r.get('observation_quality40') == 'detailed'])
     def prepare(image):
-        bands=[]
-        for part in ('Day','Night'):
-            qa=image.select('QC_'+part);valid=qa.bitwiseAnd(3).eq(0).And(qa.rightShift(6).bitwiseAnd(3).lte(1))
-            bands.append(image.select('LST_'+part+'_1km').multiply(.02).subtract(273.15).rename(part.lower()).updateMask(valid))
-        return bands[0].addBands(bands[1]).copyProperties(image,['system:time_start'])
-    return ee.ImageCollection(city.DATASET).filterDate(query.start.isoformat(),(query.end+timedelta(days=1)).isoformat()).filterBounds(extent).map(prepare).sort('system:time_start')
+        bands = []
+        for title in ('Day', 'Night'):
+            part = title.lower()
+            raw, strict, detailed = _heat_quality_masks40(image, title)
+            high = raw.updateMask(strict).rename(part)
+            extra = raw.updateMask(detailed).rename(part)
+            if quality_diagnostic:
+                bands.extend([high, extra.rename(part + '_reviewed')])
+            elif statistics:
+                bands.append(ee.Image(ee.Algorithms.If(dates[part].contains(image.date().format('YYYY-MM-dd')), extra, high)).rename(part))
+            else:
+                bands.append(high)
+        return ee.Image.cat(bands).copyProperties(image, ['system:time_start'])
+    return ee.ImageCollection(city.DATASET).filterDate(query.start.isoformat(), (query.end + timedelta(days=1)).isoformat()).filterBounds(extent).map(prepare).sort('system:time_start')
+
+def merge_quality_rows40(strict_urban, strict_rural, reviewed_urban, reviewed_rural):
+    strict_rows, strict_summary = paired_rows49(strict_urban, strict_rural)
+    reviewed_rows, _ = paired_rows49(reviewed_urban, reviewed_rural)
+    if [r['date'] for r in strict_rows] != [r['date'] for r in reviewed_rows]:
+        raise ValueError('两级质量观测日历不一致。')
+    chosen_u, chosen_r, tiers = [], [], []
+    for i, (s, r) in enumerate(zip(strict_rows, reviewed_rows)):
+        use_reviewed = not s['paired_valid'] and r['paired_valid']
+        chosen_u.append(reviewed_urban[i] if use_reviewed else strict_urban[i])
+        chosen_r.append(reviewed_rural[i] if use_reviewed else strict_rural[i])
+        tiers.append('primary' if s['paired_valid'] else 'detailed' if use_reviewed else 'unavailable')
+    rows, summary = paired_rows49(chosen_u, chosen_r)
+    for row, tier in zip(rows, tiers):
+        row['observation_quality40'] = tier
+    summary.update(primary_valid_days=tiers.count('primary'), detailed_additional_days=tiers.count('detailed'), quality_policy=FAST_HEAT50)
+    diagnostics = {'primary_valid_days': tiers.count('primary'), 'detailed_additional_days': tiers.count('detailed'), 'valid_days': summary['valid_days'], 'total_days': summary['total_days'], 'no_primary_qc_both_zones':sum(r['urban_count']==0 and r['rural_count']==0 for r in strict_rows), 'no_reviewed_qc_both_zones':sum(r['urban_count']==0 and r['rural_count']==0 for r in reviewed_rows), 'primary_mean_uhi_c':strict_summary['uhi_c']}
+    return rows, summary, diagnostics
 
 def _heat_stats_path50(query):
     raw=_heat_query50(query);raw.pop('thermal_period',None);key=hashlib.sha256(json.dumps([FAST_HEAT50,raw],sort_keys=True).encode()).hexdigest()
     return Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))/('heat-fast50-'+key+'.json')
 
 def heat50_statistics(query):
-    began=time.monotonic();d=_heat_envelope50(query,'heat50_statistics');geo=d['reference']
-    urban=ee.Geometry(geo['urban']);rural=ee.Geometry(geo['rural']);bounds=d['bounds'];extent=ee.Geometry.Rectangle([bounds[0][1],bounds[0][0],bounds[1][1],bounds[1][0]],geodesic=False)
-    zones=ee.FeatureCollection([ee.Feature(urban,{'role':'urban'}),ee.Feature(rural,{'role':'rural'})])
-    projection=ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection()
-    grid=projection.getInfo()
-    reducer=ee.Reducer.mean().combine(ee.Reducer.minMax(),sharedInputs=True).combine(ee.Reducer.count(),sharedInputs=True)
-    def reduce_zones(image,reducer):
-        return image.reduceRegions(collection=zones,reducer=reducer,crs=grid['crs'],crsTransform=grid['transform'],tileScale=4)
-    def dictionaries(fc):return fc.toList(2).map(lambda f:ee.Feature(f).toDictionary())
+    began = time.monotonic()
+    d = _heat_envelope50(query, 'heat50_statistics')
+    geo = d['reference']
+    urban = ee.Geometry(geo['urban'])
+    rural = ee.Geometry(geo['rural'])
+    bounds = d['bounds']
+    extent = ee.Geometry.Rectangle([bounds[0][1], bounds[0][0], bounds[1][1], bounds[1][0]], geodesic=False)
+    zones = ee.FeatureCollection([ee.Feature(urban, {'role': 'urban'}), ee.Feature(rural, {'role': 'rural'})])
+    projection = ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection()
+    grid = projection.getInfo()
+    reducer = ee.Reducer.mean().combine(ee.Reducer.minMax(), sharedInputs=True).combine(ee.Reducer.count(), sharedInputs=True)
+
+    def reduce_zones(image, reducer):
+        return image.reduceRegions(collection=zones, reducer=reducer, crs=grid['crs'], crsTransform=grid['transform'], tileScale=4)
+
+    def dictionaries(fc):
+        return fc.toList(2).map(lambda f: ee.Feature(f).toDictionary())
+
     def attach(image):
-        return image.set('stats50',ee.Dictionary({'date':image.date().format('YYYY-MM-dd'),'zones':dictionaries(reduce_zones(image,reducer))}))
-    collection=_heat_collection50(query,extent)
-    # Use the identical combined reducer for support and observations. A count-
-    # only reducer rasterizes fragmented polygon edges differently from a
-    # reducer shared with weighted means, and is not the same denominator.
-    raw=ee.Dictionary({'source_latest_millis':collection.aggregate_max('system:time_start'),'totals':dictionaries(reduce_zones(ee.Image.constant(1).rename('support'),reducer)),
-                       'rows':collection.map(attach).aggregate_array('stats50')}).getInfo()
-    totals={r['role']:int(r.get('count',r.get('support_count',0)) or 0) for r in raw['totals']}
+        return image.set('stats50', ee.Dictionary({'date': image.date().format('YYYY-MM-dd'), 'zones': dictionaries(reduce_zones(image, reducer))}))
+    collection = _heat_collection50(query, extent, quality_diagnostic=True)
+    raw = ee.Dictionary({'source_latest_millis': collection.aggregate_max('system:time_start'), 'totals': dictionaries(reduce_zones(ee.Image.constant(1).rename('support'), reducer)), 'rows': collection.map(attach).aggregate_array('stats50')}).getInfo()
+    totals = {r['role']: int(r.get('count', r.get('support_count', 0)) or 0) for r in raw['totals']}
     for row in raw['rows']:
-        if any((z.get(p+'_count') or 0)>totals[z['role']] for z in row['zones'] for p in ('day','night')):
-            raise HTTPException(422,'原生网格像元计数超过同口径分母，已停止展示。')
-    if min(totals.values())<5:raise HTTPException(422,'城郊至少一侧不足5个原生温度像元。')
-    for part in ('day','night'):
-        output={'urban':[],'rural':[]}
-        for row in raw['rows']:
-            for z in row['zones']:
-                output[z['role']].append({'date':row['date'],**{'LST_C_'+stat:z.get(part+'_'+stat) for stat in ('mean','min','max','count')}})
-        u=city.daily_rows(query,output['urban'],totals['urban']);r=city.daily_rows(query,output['rural'],totals['rural'])
-        rows,summary=paired_rows49(u,r)
-        summary.update(urban_total_pixels=totals['urban'],rural_total_pixels=totals['rural'])
-        d['daily' if part=='day' else 'night_daily']=rows;d['summary' if part=='day' else 'night_summary']=summary
-    from datetime import datetime,timezone
-    d.update(source_latest_date=datetime.fromtimestamp(raw['source_latest_millis']/1000,tz=timezone.utc).date().isoformat() if raw.get('source_latest_millis') else None,status='ready',statistics_revision=FAST_HEAT50,statistic='Mean of jointly QC-valid daily urban-minus-rural differences',has_map=False,map_pending=True,
-             elapsed_seconds=round(time.monotonic()-began,3),provenance={'thermal_dataset':city.DATASET,'native_thermal_grid':True,'quality':'QC mandatory=0; LST error<=2K','minimum_pixels':5,'minimum_coverage_percent':20,'aggregation':'同日、共同有效观测的城区减郊区，再对有效日期平均','urban_dataset':HEAT_SMOD49,'urban_epoch':geo['epoch'],'reference_classes':[11,12,13],'maximum_elevation_difference_m':100,'maximum_slope_degrees':5,'area_tolerance':.02,'sources':[{'title':'MODIS地表温度与质量控制','url':'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'},{'title':'GHSL城市化分类','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_SMOD_V2-0'}]})
-    if getattr(query,'reference','matched')=='ring':d['provenance'].update(reference_classes=None,maximum_elevation_difference_m=None,maximum_slope_degrees=None,reference_rule='城区边界外等面积几何环带，包含环带内实际地表类型')
-    path=_heat_stats_path50(query);path.parent.mkdir(parents=True,exist_ok=True);tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(d,allow_nan=False),encoding='utf-8');os.replace(tmp,path)
+        if any(((z.get(p + '_count') or 0) > totals[z['role']] for z in row['zones'] for p in ('day', 'night', 'day_reviewed', 'night_reviewed'))):
+            raise HTTPException(422, '原生网格像元计数超过同口径分母，已停止展示。')
+    if min(totals.values()) < 5:
+        raise HTTPException(422, '城郊至少一侧不足5个原生温度像元。')
+    quality_diagnostics = {}
+    for part in ('day', 'night'):
+        def rows_for_band(band):
+            output = {'urban': [], 'rural': []}
+            for row in raw['rows']:
+                for z in row['zones']:
+                    output[z['role']].append({'date': row['date'], **{'LST_C_' + stat: z.get(band + '_' + stat) for stat in ('mean', 'min', 'max', 'count')}})
+            return (city.daily_rows(query, output['urban'], totals['urban']), city.daily_rows(query, output['rural'], totals['rural']))
+        u, r = rows_for_band(part)
+        u2, r2 = rows_for_band(part + '_reviewed')
+        rows, summary, diagnostics = merge_quality_rows40(u, r, u2, r2)
+        summary.update(urban_total_pixels=totals['urban'], rural_total_pixels=totals['rural'])
+        quality_diagnostics[part] = diagnostics
+        d['daily' if part == 'day' else 'night_daily'] = rows
+        d['summary' if part == 'day' else 'night_summary'] = summary
+    d.update(observation_quality_revision=FAST_HEAT50, observation_quality40=quality_diagnostics, quality=HEAT_QUALITY_TEXT40)
+    from datetime import datetime, timezone
+    d.update(source_latest_date=datetime.fromtimestamp(raw['source_latest_millis'] / 1000, tz=timezone.utc).date().isoformat() if raw.get('source_latest_millis') else None, status='ready', statistics_revision=FAST_HEAT50, statistic='Mean of jointly QC-valid daily urban-minus-rural differences', has_map=False, map_pending=True, elapsed_seconds=round(time.monotonic() - began, 3), provenance={'thermal_dataset': city.DATASET, 'native_thermal_grid': True, 'quality': HEAT_QUALITY_TEXT40, 'observation_quality_revision': FAST_HEAT50, 'minimum_pixels': 5, 'minimum_coverage_percent': 20, 'aggregation': '同日、共同有效观测的城区减郊区，再对有效日期平均', 'urban_dataset': HEAT_SMOD49, 'urban_epoch': geo['epoch'], 'reference_classes': [11, 12, 13], 'maximum_elevation_difference_m': 100, 'maximum_slope_degrees': 5, 'area_tolerance': 0.02, 'sources': [{'title': 'MODIS地表温度与质量控制', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1'}, {'title': 'GHSL城市化分类', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_SMOD_V2-0'}]})
+    if getattr(query, 'reference', 'matched') == 'ring':
+        d['provenance'].update(reference_classes=None, maximum_elevation_difference_m=None, maximum_slope_degrees=None, reference_rule='城区边界外等面积几何环带，包含环带内实际地表类型')
+    path = _heat_stats_path50(query)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(d, allow_nan=False), encoding='utf-8')
+    os.replace(tmp, path)
     return d
 
-def heat50_image(query,download_map):
-    try:d=json.loads(_heat_stats_path50(query).read_text(encoding='utf-8'))
-    except (OSError,ValueError):d=heat50_statistics(query)
-    geo=d['reference'];urban=ee.Geometry(geo['urban']);rural=ee.Geometry(geo['rural']);b=d['bounds'];extent=ee.Geometry.Rectangle([b[0][1],b[0][0],b[1][1],b[1][0]],geodesic=False)
-    part=getattr(query,'thermal_period','day');valid=[r for r in d['night_daily' if part=='night' else 'daily'] if r['paired_valid']]
-    png=None;stats={}
+def heat50_image(query, download_map):
+    try:
+        d = json.loads(_heat_stats_path50(query).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        d = heat50_statistics(query)
+    geo = d['reference']
+    urban = ee.Geometry(geo['urban'])
+    rural = ee.Geometry(geo['rural'])
+    b = d['bounds']
+    extent = ee.Geometry.Rectangle([b[0][1], b[0][0], b[1][1], b[1][0]], geodesic=False)
+    part = getattr(query, 'thermal_period', 'day')
+    valid = [r for r in d['night_daily' if part == 'night' else 'daily'] if r['paired_valid']]
+    png = None
+    stats = {}
     if valid:
-        means=ee.Dictionary({r['date']:r['rural_c'] for r in valid});dates=[r['date'] for r in valid]
-        collection=_heat_collection50(query,extent).map(lambda im:im.set('heat_date50',im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('heat_date50',dates))
-        image=collection.map(lambda im:im.select(part).subtract(ee.Number(means.get(im.date().format('YYYY-MM-dd')))).rename('LST_C').toFloat()).mean()
-        projection=ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection();image=image.setDefaultProjection(projection)
-        image=image.clipToCollection(ee.FeatureCollection([ee.Feature(urban),ee.Feature(rural)]));png=download_map(image,extent,palette=['2455a4','55b8dc','f7f7e9','ffb256','c32d35'],minimum=-8,maximum=8,white_background=False)
-        area=ee.Image.pixelArea().rename('area').updateMask(image.mask()).setDefaultProjection(projection)
-        raw=ee.Dictionary({'valid_area':temperature.native_reduce(area,urban,projection,ee.Reducer.sum()),'hot_area':temperature.native_reduce(area.updateMask(image.gt(0)),urban,projection,ee.Reducer.sum())}).getInfo();valid_area=raw['valid_area'].get('area');hot_area=raw['hot_area'].get('area') or 0
-        stats={'valid_urban_area_m2':valid_area,'hot_urban_area_m2':hot_area,'hot_area_fraction':hot_area/valid_area if valid_area else None,'threshold_c':0,'definition':'城区有效原生网格内，逐日郊区基准温差平均值大于0℃的面积/有效观测面积；按像元与城区交集面积加权，缺测排除'}
-    return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision','bounds')},'operation':'heat50_image','thermal_period':part,'source_mode':'live','status':'ready','map_png_base64':png,'map_statistics':stats,'map_scale':{'minimum':-8,'maximum':8,'unit':'°C'}}
+        means = ee.Dictionary({r['date']: r['rural_c'] for r in valid})
+        dates = [r['date'] for r in valid]
+        collection = _heat_collection50(query, extent, statistics=d).map(lambda im: im.set('heat_date50', im.date().format('YYYY-MM-dd'))).filter(ee.Filter.inList('heat_date50', dates))
+        image = collection.map(lambda im: im.select(part).subtract(ee.Number(means.get(im.date().format('YYYY-MM-dd')))).rename('LST_C').toFloat()).mean()
+        projection = ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection()
+        image = image.setDefaultProjection(projection)
+        image = image.clipToCollection(ee.FeatureCollection([ee.Feature(urban), ee.Feature(rural)]))
+        png = download_map(image, extent, palette=['2455a4', '55b8dc', 'f7f7e9', 'ffb256', 'c32d35'], minimum=-8, maximum=8, white_background=False)
+        area = ee.Image.pixelArea().rename('area').updateMask(image.mask()).setDefaultProjection(projection)
+        raw = ee.Dictionary({'valid_area': temperature.native_reduce(area, urban, projection, ee.Reducer.sum()), 'hot_area': temperature.native_reduce(area.updateMask(image.gt(0)), urban, projection, ee.Reducer.sum())}).getInfo()
+        valid_area = raw['valid_area'].get('area')
+        hot_area = raw['hot_area'].get('area') or 0
+        stats = {'valid_urban_area_m2': valid_area, 'hot_urban_area_m2': hot_area, 'hot_area_fraction': hot_area / valid_area if valid_area else None, 'threshold_c': 0, 'definition': '城区有效原生网格内，逐日郊区基准温差平均值大于0℃的面积/有效观测面积；按像元与城区交集面积加权，缺测排除'}
+    return {**{k: d[k] for k in ('schema', 'dataset', 'metric', 'city', 'district', 'start', 'end', 'boundary_revision', 'boundary_code', 'boundary_geometry_sha256', 'method_revision', 'bounds')}, 'operation': 'heat50_image', 'observation_quality_revision': FAST_HEAT50, 'thermal_period': part, 'source_mode': 'live', 'status': 'ready', 'map_png_base64': png, 'map_statistics': stats, 'map_scale': {'minimum': -8, 'maximum': 8, 'unit': '°C'}}
 
 """QC-screened surface factors aggregated onto the unchanged MODIS LST grid."""
 def thermal_factors50(query):
