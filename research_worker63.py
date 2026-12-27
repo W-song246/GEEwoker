@@ -143,9 +143,13 @@ def _build_stack63(query):
     built_fraction = built.divide(ee.Image.pixelArea()).clamp(0, 1).rename('built_surface_fraction').setDefaultProjection(built.projection())
     stack = stack.addBands(native(built_fraction))
     available.append('built_surface_fraction')
-    population = ee.Image('JRC/GHSL/P2023A/GHS_POP/' + str(geo['epoch'])).select('population_count')
+    from population_policy44 import load_population
+    population,pop_source=load_population(query)
     density = population.divide(ee.Image.pixelArea()).multiply(1000000.0).rename('population_density_km2').setDefaultProjection(population.projection())
-    stack = stack.addBands(native(density))
+    # The constrained annual product may mask source cells. Never estimate
+    # their population as zero or extrapolate density into incomplete grids.
+    population_coverage=native(population.mask().unmask(0).setDefaultProjection(population.projection()))
+    stack = stack.addBands(native(density).updateMask(population_coverage.gte(.99)))
     available.append('population_density_km2')
     height = ee.Image('JRC/GHSL/P2023A/GHS_BUILT_H/2018').select('built_height')
     height = height.updateMask(height.gte(0)).rename('building_height_m')
@@ -161,6 +165,7 @@ def _build_stack63(query):
     stack = stack.addBands(ee.Image.pixelLonLat()).addBands(ee.Image.pixelCoordinates(projection).rename(['grid_x', 'grid_y'])).clipToCollection(zones)
     sources = [{'id': 'lst_c', 'title': 'MOD11A1 日地表温度', 'dataset': city.DATASET, 'resolution_m': 1000, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD11A1', 'quality': n.HEAT_QUALITY_TEXT40 + '；网格覆盖至少20%的共同有效日期'}, {'id': 'ndvi', 'title': 'MOD13Q1 植被指数', 'dataset': 'MODIS/061/MOD13Q1', 'resolution_m': 250, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD13Q1', 'quality': 'SummaryQA=0；16天合成，与查询时段重叠的记录'}, {'id': 'ndbi', 'title': 'MOD09A1 建成区光谱指数', 'dataset': 'MODIS/061/MOD09A1', 'resolution_m': 500, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MOD09A1', 'quality': '清空、无阴影/卷云/雪；NIR/SWIR最高质量；(SWIR−NIR)/(SWIR+NIR)'}, {'id': 'albedo', 'title': 'MCD43A3 短波白天空反照率', 'dataset': 'MODIS/061/MCD43A3', 'resolution_m': 500, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD43A3', 'quality': '完整BRDF反演；以记录日期为中心的16天窗口，仅用于回顾性因子分析'}, {'id': 'landcover', 'title': 'MCD12Q1 地表覆盖分类', 'dataset': 'MODIS/061/MCD12Q1', 'year': landyear, 'resolution_m': 500, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/MODIS_061_MCD12Q1', 'quality': '森林1—5类、建成13类、水体17类；分类面积占比，不等于精确不透水面/建筑密度'}, {'id': 'terrain', 'title': 'SRTM 高程与坡度', 'dataset': 'USGS/SRTMGL1_003', 'resolution_m': 30, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003', 'quality': '原始高程与推导坡度按面积聚合'}]
     sources.extend([{'id': 'built_surface_fraction', 'title': 'GHSL 建成地表面积占比基线', 'dataset': 'JRC/GHSL/P2023A/GHS_BUILT_S', 'year': geo['epoch'], 'resolution_m': 100, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_BUILT_S', 'quality': '建成面积m²除以原网格面积，再按面积聚合；使用' + str(geo['epoch']) + '年基线，未使用2025/2030外推'}, {'id': 'population_density_km2', 'title': 'GHSL 估算人口密度背景', 'dataset': 'JRC/GHSL/P2023A/GHS_POP', 'year': geo['epoch'], 'resolution_m': 100, 'url': 'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_POP', 'quality': '原网格人数除以原网格面积，转为人/km²后面积加权聚合；' + str(geo['epoch']) + '年估算基线，不将抽样密度相加为总人数'}])
+    sources[-1].update(pop_source,quality=pop_source['quality']+'；同温度网格人口覆盖不足99%排除')
     sources.append({'id': 'building_height_m', 'title': 'GHSL 网格平均建筑高度', 'dataset': 'JRC/GHSL/P2023A/GHS_BUILT_H', 'year': 2018, 'resolution_m': 100, 'unit': 'm', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_BUILT_H', 'quality': '网格平均建筑高度；按面积聚合到温度原生网格'})
     sources.append(gdp_source)
     d.update(sources=sources, features=available, target='suhi_c', thermal_period=period, paired_dates=dates, sampling={'seed': 5011, 'maximum': 2400, 'grid': 'MOD11A1 original projection and transform', 'resolution_m': 1000, 'resampling': '细网格因子按面积平均到温度原生网格；温度不重采样', 'missing': '缺失因子保持为空；相关分析分别使用各因子的有效配对，不填造像元。', 'domain': '城区及其郊区参考范围', 'aggregation': '先逐日减同日郊区均温，再按有效日期聚合；每个网格保留其有效观测', 'landcover_year': landyear, 'days': days, 'paired_days': len(dates)})
@@ -241,12 +246,15 @@ def _native_view63(query, factor, d, scope):
         source = {'id': factor, 'title': 'GHSL 网格平均建筑高度', 'dataset': 'JRC/GHSL/P2023A/GHS_BUILT_H', 'year': 2018, 'resolution_m': 100, 'quality': '原始100m网格平均建筑高度，不等于单栋楼高；模型按面积聚合', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_BUILT_H'}
     elif factor in ('built_surface_fraction', 'population_density_km2'):
         is_population = factor == 'population_density_km2'
-        dataset = 'JRC/GHSL/P2023A/' + ('GHS_POP' if is_population else 'GHS_BUILT_S')
-        band = 'population_count' if is_population else 'built_surface'
-        raw = ee.Image(dataset + '/' + str(epoch)).select(band)
-        raw = raw.updateMask(raw.gte(0))  # Negative population/built values are invalid, not zero.
+        if is_population:
+            from population_policy44 import load_population
+            raw,source=load_population(query)
+        else:
+            dataset='JRC/GHSL/P2023A/GHS_BUILT_S'
+            raw=ee.Image(dataset+'/'+str(epoch)).select('built_surface')
+            raw=raw.updateMask(raw.gte(0))
+            source={'id':factor,'title':'GHSL 建成地表面积占比','dataset':dataset,'year':epoch,'resolution_m':100,'quality':'建成面积m²/原网格面积；显示原始100m网格','url':'https://developers.google.com/earth-engine/datasets/catalog/'+dataset.replace('/','_')}
         image = raw.divide(ee.Image.pixelArea()).multiply(1000000.0 if is_population else 1).rename(factor).setDefaultProjection(raw.projection())
-        source = {'id': factor, 'title': 'GHSL 估算人口密度背景' if is_population else 'GHSL 建成地表面积占比', 'dataset': dataset, 'year': epoch, 'resolution_m': 100, 'quality': '原始100m背景；人数/像元面积转换为人/km²' if is_population else '建成面积m²/原网格面积；显示原始100m网格', 'url': 'https://developers.google.com/earth-engine/datasets/catalog/' + dataset.replace('/', '_')}
     elif factor == 'gdp_density_ppp_km2':
         image, source = _gdp63(query, None)
         if image is None:
@@ -468,7 +476,8 @@ def classify_suhi28(image):
 
 
 def population_exposure39(query, download_map):
-    """Population-conserving overlay on the actual MODIS grid, using GHSL baseline counts."""
+    """Population-conserving overlay on the actual MODIS grid."""
+    from population_policy44 import load_population, METHOD
     began=time.monotonic()
     if getattr(query,'product','modis')!='modis':
         raise HTTPException(422,'人口热暴露使用MODIS连续观测网格。')
@@ -480,9 +489,8 @@ def population_exposure39(query, download_map):
         raise HTTPException(422,'人口热暴露至少需要3个城郊共同有效观测日期。')
     heat=heat.select('suhi_c').clip(scope)
     projection=heat.projection()
-    epoch=d['reference']['epoch']
-    raw=ee.Image('JRC/GHSL/P2023A/GHS_POP/'+str(epoch)).select('population_count')
-    raw=raw.updateMask(raw.gte(0))
+    raw,source=load_population(query)
+    epoch=source['year']
     # Aggregate persons per square metre by overlap area, then recover persons
     # on the temperature grid. Mask incomplete population coverage explicitly.
     density=raw.divide(ee.Image.pixelArea()).setDefaultProjection(raw.projection())
@@ -508,6 +516,9 @@ def population_exposure39(query, download_map):
         raise HTTPException(422,'当前热观测与人口背景没有共同完整覆盖网格。')
     exposed=totals.get('exposed_population') or 0
     metrics={'population_year':epoch,'heat_threshold_c':threshold,'dense_threshold_people_km2':3000,'valid_population':valid,'exposed_population':exposed,'exposed_fraction':exposed/valid if valid>0 else None,'priority_population':totals.get('priority_population') or 0,'valid_area_m2':totals['valid_area_m2'],'thermal_area_m2':totals.get('thermal_area_m2'),'coverage_fraction':totals['valid_area_m2']/totals['thermal_area_m2'] if totals.get('thermal_area_m2') else None,'districts':[],'vulnerability_status':'total_population_only','definition':'研究时段平均地表热岛强度达到自定义阈值的有效网格内GHSL基线估计人口；分母为热观测与人口共同有效覆盖范围内的基线估计人口','population_alignment':'原始人口数先转为单位面积人数，按面积加权聚合到MODIS原生网格，再乘目标网格实际面积；边界统计按交叠面积加权；人口覆盖不足99%的温度网格排除','application':'历史人口热暴露与空间治理优先区；分年龄脆弱性及气象预报数据尚未接入'}
+    metrics.update(population_nature=source['data_nature'],population_dataset=source['dataset'],population_method_revision=METHOD,
+                   population_fallback_reason=source.get('fallback_reason'),
+                   definition='达到地表热岛阈值网格内的人口模型估计。分母为研究时段热观测及实际选用人口产品的共同有效覆盖估计人口，未覆盖网格不外推。')
     for item in packed.get('districts',[]):
         row=item.get('properties',{});total=row.get('population');value=row.get('exposed_population') or 0
         metrics['districts'].append({'code':row.get('code'),'name':row.get('name'),'valid_population':total,'exposed_population':value,'exposed_fraction':value/total if total and total>0 else None,'priority_population':row.get('priority_population') or 0})
@@ -515,6 +526,6 @@ def population_exposure39(query, download_map):
     palette=['dce9ec','e8a657','8397b6','b84948']
     png=download_map(overlay,scope,palette=palette,minimum=0,maximum=3,white_background=False)
     coords=packed['bounds'][0];bounds=[[min(v[1] for v in coords),min(v[0] for v in coords)],[max(v[1] for v in coords),max(v[0] for v in coords)]]
-    source={'id':'population_density_km2','title':'GHSL估算人口背景','dataset':'JRC/GHSL/P2023A/GHS_POP','year':epoch,'resolution_m':100,'quality':'使用观测年前已发布的历史基线；负值及缺测保留掩膜；人数按面积守恒聚合','url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_POP'}
+    source={**source,'quality':source['quality']+'；按面积守恒聚合；同热观测网格人口覆盖不足99%排除'}
     count=sum((packed.get('classes',{}).get('value',{}) or {}).values())
     return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision')},'operation':'heat50_layer63','observation_quality_revision':n.FAST_HEAT50,'source_mode':'live','status':'ready','factor':'population_exposure39','product':'modis','display':getattr(query,'display','fixed'),'thermal_period':query.thermal_period,'background':False,'dates':dates,'sources':sources+[source],'bounds':bounds,'map_png_base64':png,'exposure39':metrics,'distribution':{'value_count':count,'value_min':0,'value_max':3},'map_scale':{'minimum':0,'maximum':3,'unit':'叠加类别','palette':palette,'mode':'classes','classes':['低热岛／低人口密度','高热岛／低人口密度','低热岛／高人口密度','高热岛／高人口密度'],'rule':'地表热岛阈值 '+str(threshold)+'℃；人口密度阈值3000人/km²；阈值用于研究筛选'},'elapsed_seconds':round(time.monotonic()-began,3)}
