@@ -77,7 +77,7 @@ def _heat_geometry49(query, feature):
     began=time.monotonic();timings=[]
     def measured(saved,cache):
         result=copy.deepcopy(saved)
-        result['performance46']={'geometry_cache':cache,'geometry_seconds':round(time.monotonic()-began,3),'gee_calls':sum(row.get('remote',True) for row in timings),'stages':list(timings)}
+        result['performance46']={'geometry_pipeline':'rural-union-local49-v1','geometry_cache':cache,'geometry_seconds':round(time.monotonic()-began,3),'gee_calls':sum(row.get('remote',True) for row in timings),'stages':list(timings)}
         return result
     epoch = min(2020, max(1975, query.start.year // 5 * 5))
     code = str(feature['properties']['adcode'])
@@ -123,10 +123,11 @@ def _heat_geometry49(query, feature):
         metadata=_geometry_info63(ee.Dictionary({'core':core_expr,'area':core_expr.area(1,local),'elevation':elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=core_expr,crs=proj,maxPixels=20000000.0,tileScale=16).get('elevation')}),'城区投影面积及地形',timings)
         core=ee.Geometry(metadata['core']);target=metadata['area'];core_elevation=ee.Number(metadata['elevation'])
         eligible = smod.gte(11).And(smod.lte(13)).And(elevation.subtract(core_elevation).abs().lte(100)).And(slope.lte(5))
-        rural_data = _geometry_info63(vectors(eligible, core.buffer(50000, ee.ErrorMargin(1, 'projected'), local)).map(lambda f: f.setGeometry(f.geometry().transform(local, 1))).geometry(1).difference(core, 1, local), '筛选乡村地形',timings)
+        rural_data = _geometry_info63(vectors(eligible, core.buffer(50000, ee.ErrorMargin(1, 'projected'), local)).map(lambda f: f.setGeometry(f.geometry().transform(local, 1))), '筛选乡村地形',timings)
         local_began46=time.monotonic()
         core_shape = _valid63(_shape63(metadata['core']))
-        rural_shape = _valid63(_shape63(rural_data)).difference(core_shape)
+        from shapely.ops import unary_union
+        rural_shape = _valid63(unary_union([_valid63(_shape63(f['geometry'])) for f in rural_data['features']])).difference(core_shape)
         if abs(core_shape.area - target) / max(target, 1) > 0.0001:
             raise HTTPException(422, '城区投影面积校验未通过，停止城郊计算。')
         low = 0.0
