@@ -61,67 +61,102 @@ _heat_geometries49={};_heat_geometry_lock49=threading.RLock()
 from shapely.geometry import shape as _shape63,mapping as _mapping63
 from shapely import make_valid as _valid63
 
-def _geometry_info63(value,stage):
-    try:return value.getInfo()
-    except Exception as error:
-        reason='卫星计算内存上限' if 'memory limit' in str(error).lower() else '卫星计算内部暂时错误' if 'internal error' in str(error).lower() else '卫星计算暂未完成'
-        raise HTTPException(422,'城郊边界'+stage+'：'+reason+'，可稍后重试。') from error
+_heat_geometry_locks46 = [threading.RLock() for _ in range(32)]
 
-def _heat_geometry49(query,feature):
-    epoch=min(2020,max(1975,(query.start.year//5)*5))
-    code=str(feature['properties']['adcode'])
-    if code.endswith('0000') and code not in ('110000','120000','310000','500000'):
-        raise HTTPException(422,'省级范围请先选择研究城市；省内各城市不能合并为一个城区。')
-    key=hashlib.sha256(json.dumps([HEAT_REVISION49,code,epoch,feature['geometry']],sort_keys=True,separators=(',',':')).encode()).hexdigest()
-    path=Path(os.getenv('MELON_QUERY_CACHE_DIR','/tmp/melon-query-cache'))/('heat-geometry49-'+key+'.json')
-    with _heat_geometry_lock49:
-        if key in _heat_geometries49:return copy.deepcopy(_heat_geometries49[key])
+def _geometry_info63(value, stage, timings=None):
+    began=time.monotonic()
+    try:
+        return value.getInfo()
+    except Exception as error:
+        reason = '卫星计算内存上限' if 'memory limit' in str(error).lower() else '卫星计算内部暂时错误' if 'internal error' in str(error).lower() else '卫星计算暂未完成'
+        raise HTTPException(422, '城郊边界' + stage + '：' + reason + '，可稍后重试。') from error
+    finally:
+        if timings is not None:timings.append({'stage':stage,'seconds':round(time.monotonic()-began,3)})
+
+def _heat_geometry49(query, feature):
+    began=time.monotonic();timings=[]
+    def measured(saved,cache):
+        result=copy.deepcopy(saved)
+        result['performance46']={'geometry_cache':cache,'geometry_seconds':round(time.monotonic()-began,3),'gee_calls':sum(row.get('remote',True) for row in timings),'stages':list(timings)}
+        return result
+    epoch = min(2020, max(1975, query.start.year // 5 * 5))
+    code = str(feature['properties']['adcode'])
+    if code.endswith('0000') and code not in ('110000', '120000', '310000', '500000'):
+        raise HTTPException(422, '省级范围请先选择研究城市；省内各城市不能合并为一个城区。')
+    key = hashlib.sha256(json.dumps([HEAT_REVISION49, code, epoch, feature['geometry']], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    path = Path(os.getenv('MELON_QUERY_CACHE_DIR', '/tmp/melon-query-cache')) / ('heat-geometry49-' + key + '.json')
+    with _heat_geometry_locks46[int(key[:8],16)%len(_heat_geometry_locks46)]:
+        if key in _heat_geometries49:
+            return measured(_heat_geometries49[key],'memory')
         try:
-            saved=json.loads(path.read_text(encoding='utf-8'))
-            if saved.get('revision')==HEAT_REVISION49:
-                _heat_geometries49[key]=saved;return copy.deepcopy(saved)
-        except (OSError,ValueError):pass
-        scope=ee.Geometry(feature['geometry']);smod=ee.Image(HEAT_SMOD49+'/'+str(epoch)).select('smod_code');proj=smod.projection()
-        def vectors(mask,area):
-            return mask.selfMask().toInt().reduceToVectors(reducer=ee.Reducer.countEvery(),geometry=area,crs=proj,geometryType='polygon',geometryInNativeProjection=True,eightConnected=True,bestEffort=False,maxPixels=2e7,tileScale=16)
-        centres=vectors(smod.eq(30),scope).map(lambda f:f.set('area49',f.geometry().area(30))).sort('area49',False)
-        first=_geometry_info63(centres.first(),'识别城区')
-        if first is None:raise HTTPException(422,'所选范围没有GHSL城市中心区，保留温度与植被结果；可选择所属城市查看城郊温差。')
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            if saved.get('revision') == HEAT_REVISION49:
+                _heat_geometries49[key] = saved
+                return measured(saved,'disk')
+        except (OSError, ValueError):
+            pass
+        scope = ee.Geometry(feature['geometry'])
+        smod = ee.Image(HEAT_SMOD49 + '/' + str(epoch)).select('smod_code')
+        proj = smod.projection()
+
+        def vectors(mask, area):
+            return mask.selfMask().toInt().reduceToVectors(reducer=ee.Reducer.countEvery(), geometry=area, crs=proj, geometryType='polygon', geometryInNativeProjection=True, eightConnected=True, bestEffort=False, maxPixels=20000000.0, tileScale=16)
+        centres = vectors(smod.eq(30), scope).map(lambda f: f.set('area49', f.geometry().area(30))).sort('area49', False)
+        selected=ee.Feature(centres.first())
+        first = _geometry_info63(ee.Algorithms.If(centres.size().gt(0),ee.Dictionary({'feature':selected,'longitude':selected.geometry().centroid(1).transform('EPSG:4326',1).coordinates().get(0)}),None), '识别城区及位置',timings)
+        if first is None:
+            raise HTTPException(422, '所选范围没有GHSL城市中心区，保留温度与植被结果；可选择所属城市查看城郊温差。')
+
         def points(v):
-            if isinstance(v,list) and len(v)>=2 and isinstance(v[0],(int,float)):yield v
-            elif isinstance(v,list):
-                for item in v:yield from points(item)
-        longitudes=[_geometry_info63(ee.Geometry(first['geometry']).centroid(1).transform('EPSG:4326',1).coordinates(),'城区位置与面积')[0]]
-        zone=max(1,min(60,int(((min(longitudes)+max(longitudes))/2+180)//6)+1))
-        local=ee.Projection('EPSG:'+str(32600+zone))
-        core=ee.Geometry(_geometry_info63(ee.Geometry(first['geometry']).transform(local,1),'城区位置与面积'));target=_geometry_info63(core.area(1,local),'城区位置与面积')
-        dem=ee.Image('USGS/SRTMGL1_003').select('elevation')
-        elevation=dem.reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096)
-        slope=ee.Terrain.slope(dem).reduceResolution(reducer=ee.Reducer.mean(),maxPixels=4096)
-        core_elevation=ee.Number(_geometry_info63(elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=core,crs=proj,maxPixels=2e7,tileScale=16).get('elevation'),'城区地形统计'))
-        eligible=smod.gte(11).And(smod.lte(13)).And(elevation.subtract(core_elevation).abs().lte(100)).And(slope.lte(5))
-        rural_geometry=ee.Geometry(_geometry_info63(vectors(eligible,core.buffer(50000,ee.ErrorMargin(1,'projected'),local)).map(lambda f:f.setGeometry(f.geometry().transform(local,1))).geometry(1).difference(core,1,local),'筛选乡村地形'))
-        # Each iteration reuses vector geometry. No raster coarsening or bestEffort.
-        core_shape=_valid63(_shape63(_geometry_info63(core,'整理城区边界')))
-        rural_shape=_valid63(_shape63(_geometry_info63(rural_geometry,'整理乡村边界'))).difference(core_shape)
-        if abs(core_shape.area-target)/max(target,1)>.0001:raise HTTPException(422,'城区投影面积校验未通过，停止城郊计算。')
-        low=0.;high=50000.
+            if isinstance(v, list) and len(v) >= 2 and isinstance(v[0], (int, float)):
+                yield v
+            elif isinstance(v, list):
+                for item in v:
+                    yield from points(item)
+        longitudes = [first['longitude']]
+        zone = max(1, min(60, int(((min(longitudes) + max(longitudes)) / 2 + 180) // 6) + 1))
+        local = ee.Projection('EPSG:' + str(32600 + zone))
+        dem = ee.Image('USGS/SRTMGL1_003').select('elevation')
+        elevation = dem.reduceResolution(reducer=ee.Reducer.mean(), maxPixels=4096)
+        slope = ee.Terrain.slope(dem).reduceResolution(reducer=ee.Reducer.mean(), maxPixels=4096)
+        core_expr=ee.Geometry(first['feature']['geometry']).transform(local,1)
+        metadata=_geometry_info63(ee.Dictionary({'core':core_expr,'area':core_expr.area(1,local),'elevation':elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=core_expr,crs=proj,maxPixels=20000000.0,tileScale=16).get('elevation')}),'城区投影面积及地形',timings)
+        core=ee.Geometry(metadata['core']);target=metadata['area'];core_elevation=ee.Number(metadata['elevation'])
+        eligible = smod.gte(11).And(smod.lte(13)).And(elevation.subtract(core_elevation).abs().lte(100)).And(slope.lte(5))
+        rural_data = _geometry_info63(vectors(eligible, core.buffer(50000, ee.ErrorMargin(1, 'projected'), local)).map(lambda f: f.setGeometry(f.geometry().transform(local, 1))).geometry(1).difference(core, 1, local), '筛选乡村地形',timings)
+        local_began46=time.monotonic()
+        core_shape = _valid63(_shape63(metadata['core']))
+        rural_shape = _valid63(_shape63(rural_data)).difference(core_shape)
+        if abs(core_shape.area - target) / max(target, 1) > 0.0001:
+            raise HTTPException(422, '城区投影面积校验未通过，停止城郊计算。')
+        low = 0.0
+        high = 50000.0
         for _ in range(15):
-            middle=(low+high)/2
-            candidate=core_shape.buffer(middle,quad_segs=128).difference(core_shape).intersection(rural_shape)
-            a=candidate.area
-            if a>=target:high=middle
-            else:low=middle
-        selected=core_shape.buffer(high,quad_segs=128).difference(core_shape).intersection(rural_shape)
-        rural=ee.Geometry(_mapping63(selected),proj=local,geodesic=False)
-        raw=_geometry_info63(ee.Dictionary({'urban':core.transform('EPSG:4326',1),'rural':rural.transform('EPSG:4326',1),'urban_area_m2':target,'rural_area_m2':selected.area,'maximum_rural_area_m2':rural_shape.area,'radius_m':high,'urban_elevation_m':core_elevation,'rural_elevation_m':elevation.reduceRegion(reducer=ee.Reducer.mean(),geometry=rural,crs=proj,maxPixels=2e7,tileScale=16).get('elevation'),'overlap_m2':core_shape.intersection(selected).area}),'最终面积复核')
-        if raw['urban_area_m2']<4e6:raise HTTPException(422,'城市中心区面积不足4平方公里，当前1公里温度产品不适合计算该范围的城郊温差。')
-        ratio=raw['rural_area_m2']/raw['urban_area_m2']
-        if abs(ratio-1)>.02 or raw['overlap_m2']>max(100,raw['urban_area_m2']*.0001):raise HTTPException(422,'城郊划分校验未通过：面积比 '+str(round(ratio,5))+'，交叠 '+str(round(raw['overlap_m2']))+'平方米；50公里内可用乡村 '+str(round(raw['maximum_rural_area_m2']/1e6,2))+'平方公里。')
-        if len(json.dumps(raw))>2_000_000:raise HTTPException(422,'城郊边界过于复杂，当前计算未通过边界大小检查。')
-        saved={**raw,'revision':HEAT_REVISION49,'epoch':epoch,'boundary_code':code,'area_ratio':ratio,'geometry_key':key}
-        path.parent.mkdir(parents=True,exist_ok=True);temporary=path.with_suffix('.tmp');temporary.write_text(json.dumps(saved,allow_nan=False),encoding='utf-8');os.replace(temporary,path)
-        _heat_geometries49[key]=saved;return copy.deepcopy(saved)
+            middle = (low + high) / 2
+            candidate = core_shape.buffer(middle, quad_segs=128).difference(core_shape).intersection(rural_shape)
+            a = candidate.area
+            if a >= target:
+                high = middle
+            else:
+                low = middle
+        selected = core_shape.buffer(high, quad_segs=128).difference(core_shape).intersection(rural_shape)
+        rural = ee.Geometry(_mapping63(selected), proj=local, geodesic=False)
+        timings.append({'stage':'本地等面积选区','seconds':round(time.monotonic()-local_began46,3),'remote':False})
+        raw = _geometry_info63(ee.Dictionary({'urban': core.transform('EPSG:4326', 1), 'rural': rural.transform('EPSG:4326', 1), 'urban_area_m2': target, 'rural_area_m2': selected.area, 'maximum_rural_area_m2': rural_shape.area, 'radius_m': high, 'urban_elevation_m': core_elevation, 'rural_elevation_m': elevation.reduceRegion(reducer=ee.Reducer.mean(), geometry=rural, crs=proj, maxPixels=20000000.0, tileScale=16).get('elevation'), 'overlap_m2': core_shape.intersection(selected).area}), '最终面积复核',timings)
+        if raw['urban_area_m2'] < 4000000.0:
+            raise HTTPException(422, '城市中心区面积不足4平方公里，当前1公里温度产品不适合计算该范围的城郊温差。')
+        ratio = raw['rural_area_m2'] / raw['urban_area_m2']
+        if abs(ratio - 1) > 0.02 or raw['overlap_m2'] > max(100, raw['urban_area_m2'] * 0.0001):
+            raise HTTPException(422, '城郊划分校验未通过：面积比 ' + str(round(ratio, 5)) + '，交叠 ' + str(round(raw['overlap_m2'])) + '平方米；50公里内可用乡村 ' + str(round(raw['maximum_rural_area_m2'] / 1000000.0, 2)) + '平方公里。')
+        if len(json.dumps(raw)) > 2000000:
+            raise HTTPException(422, '城郊边界过于复杂，当前计算未通过边界大小检查。')
+        saved = {**raw, 'revision': HEAT_REVISION49, 'epoch': epoch, 'boundary_code': code, 'area_ratio': ratio, 'geometry_key': key}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(saved, allow_nan=False), encoding='utf-8')
+        os.replace(temporary, path)
+        _heat_geometries49[key] = saved
+        return measured(saved,'miss')
 
 def heat_island49(query,download_map):
     city.validate_period(query)
@@ -285,6 +320,7 @@ def _heat_stats_path50(query):
 def heat50_statistics(query):
     began = time.monotonic()
     d = _heat_envelope50(query, 'heat50_statistics')
+    envelope_done=time.monotonic()
     geo = d['reference']
     urban = ee.Geometry(geo['urban'])
     rural = ee.Geometry(geo['rural'])
@@ -293,6 +329,7 @@ def heat50_statistics(query):
     zones = ee.FeatureCollection([ee.Feature(urban, {'role': 'urban'}), ee.Feature(rural, {'role': 'rural'})])
     projection = ee.ImageCollection(city.DATASET).first().select('LST_Day_1km').projection()
     grid = projection.getInfo()
+    grid_done=time.monotonic()
     reducer = ee.Reducer.mean().combine(ee.Reducer.minMax(), sharedInputs=True).combine(ee.Reducer.count(), sharedInputs=True)
 
     def reduce_zones(image, reducer):
@@ -305,6 +342,10 @@ def heat50_statistics(query):
         return image.set('stats50', ee.Dictionary({'date': image.date().format('YYYY-MM-dd'), 'zones': dictionaries(reduce_zones(image, reducer))}))
     collection = _heat_collection50(query, extent, quality_diagnostic=True)
     raw = ee.Dictionary({'source_latest_millis': collection.aggregate_max('system:time_start'), 'totals': dictionaries(reduce_zones(ee.Image.constant(1).rename('support'), reducer)), 'rows': collection.map(attach).aggregate_array('stats50')}).getInfo()
+    reduction_done=time.monotonic()
+    d['performance46']={'revision':'cold-query-stages46-v1','geometry':geo.get('performance46'),
+        'envelope_seconds':round(envelope_done-began,3),'projection_seconds':round(grid_done-envelope_done,3),
+        'native_reduction_seconds':round(reduction_done-grid_done,3),'fresh_statistics':True}
     totals = {r['role']: int(r.get('count', r.get('support_count', 0)) or 0) for r in raw['totals']}
     for row in raw['rows']:
         if any(((z.get(p + '_count') or 0) > totals[z['role']] for z in row['zones'] for p in ('day', 'night', 'day_reviewed', 'night_reviewed'))):
@@ -417,5 +458,6 @@ def thermal_factors50(query):
     sources.extend([{'id':'built_surface_fraction','title':'GHSL 建成地表面积占比基线','dataset':'JRC/GHSL/P2023A/GHS_BUILT_S','year':geo['epoch'],'resolution_m':100,'url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_BUILT_S','quality':'建成面积m²除以原网格面积，再按面积聚合；使用'+str(geo['epoch'])+'年基线，未使用2025/2030外推'},
                     {'id':'population_density_km2','title':'GHSL 估算人口密度背景','dataset':'JRC/GHSL/P2023A/GHS_POP','year':geo['epoch'],'resolution_m':100,'url':'https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_POP','quality':'原网格人数除以原网格面积，转为人/km²后面积加权聚合；'+str(geo['epoch'])+'年估算基线，不将抽样密度相加为总人数'}])
     return {**{k:d[k] for k in ('schema','dataset','metric','city','district','start','end','boundary_revision','boundary_code','boundary_geometry_sha256','method_revision','bounds','reference_mode')},'operation':'thermal_factors50','status':'ready','source_mode':'live','rows':rows,'features':available,'sample_count':len(rows),'sampling':{'seed':5011,'maximum':2400,'grid':'MOD11A1 original projection and transform','resampling':'各细网格因子按面积平均到MODIS温度原生网格；温度不重采样','missing':'缺测保留；模型仅使用其所需因子共同有效样本','landcover_year':landyear,'days':days},'sources':sources,'elapsed_seconds':round(time.monotonic()-began,3)}
+
 
 
